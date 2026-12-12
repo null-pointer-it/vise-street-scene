@@ -68,7 +68,8 @@ page = UI.page({
     },
 })
 
-UI.register("VISE Street Scene", page, { desc = "Street race settings." })
+-- (not listed on the UI kit's shared Mods page: that page opens with F10, which is VODKA's
+-- overlay key, and LB + RB, which the game uses while driving)
 
 -- the race script asks for the settings when it (re)loads
 vise.events.on("street_race:hello", function()
