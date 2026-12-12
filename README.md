@@ -1,4 +1,6 @@
-# VISE Street Scene
+﻿# VISE Street Scene
+
+![VISE Street Scene](images/screenshot.png)
 
 Free-roam street races for GTA VI, as a script for [VISE](https://github.com/letilav0/VISE).
 
@@ -30,12 +32,12 @@ Pull up next to a car with a driver and hold the horn. Not everyone wants to rac
 
 - **With a waypoint set**, the race goes to your waypoint.
 - **With no waypoint**, you choose who picks the finish:
-  - **They pick:** the rival picks a finish on a road 1–1.6 km away.
+  - **They pick:** the rival picks a finish on a road 1â€“1.6 km away.
   - **I pick on the map:** open the map and set a waypoint. Close it without one and the race is off.
 
 ### Race spots
 
-Every few minutes a pop-up says a street race is starting nearby, and a dot marks the spot on your map. Race spots come more often at night (21:00–06:00).
+Every few minutes a pop-up says a street race is starting nearby, and a dot marks the spot on your map. Race spots come more often at night (21:00â€“06:00).
 
 Drive there and you'll find 1 to 3 rivals waiting. Pull up next to them and accept: the rival picks the finish line.
 
