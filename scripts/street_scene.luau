@@ -81,7 +81,9 @@ type Race = {
     cops: boolean?, cops_at: number?, cops_stars: number?,
     line_wait: number?, cover_hold: number?, spot_blip: number?,
     extras: { Extra }?, extra_jobs: { ExtraJob }?,
-    finished_n: number?, main_done: boolean?, prog: Progress?, far_kick_t: number?, far_stop: number?,
+    cum: { number }?, my_cp: number?, start_x: number?, start_y: number?, start_z: number?,
+    finished_n: number?, main_done: boolean?, called: boolean?,
+    asked_finish: boolean?, leave_t: number?, prog: Progress?, far_kick_t: number?, far_stop: number?,
     out_t: number?, block_t: number?,
     lined: boolean?, pre_route: { { x: number, y: number, z: number } }?, my_veh: string?,
     blip_tries: number?, blip_t: number?,
@@ -98,6 +100,7 @@ type Race = {
 }
 
 local race: Race? = nil
+local call_pending = false
 local horn_held = 0.0
 local horn_fired = false
 local hud_lines: { string } = {}
@@ -251,6 +254,16 @@ local LINE_UP_GAP_M = 2.6        -- each car this far to the side of the route's
 
 local function hold(veh: string, on: boolean)
     call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, on)
+end
+
+-- Distance left to the finish along the route from (x, y), near route point cp; a straight line
+-- to the finish before the route is known
+local function route_left(r: Race, cp: number, x: number, y: number): number
+    local cum = r.cum
+    if cum == nil or r.route[cp] == nil or cum[cp] == nil then
+        return dist2d(x, y, r.fx, r.fy)
+    end
+    return dist2d(x, y, r.route[cp].x, r.route[cp].y) + cum[cp]
 end
 
 -- A stalled rival: first a nudge (aim again, a push); from the second stall on, if you can't see
@@ -417,6 +430,37 @@ local function nearby_vehicles(me: string): { string }
     return out
 end
 
+-- Clears traffic (and parked cars) round the start line while the screen is dark, so nobody
+-- crashes into a stranger at GO. The race cars are the script's own (mission) cars, which the
+-- clear leaves alone; checked after anyway.
+local CLEAR_START_M = 45.0
+local function clear_start(r: Race, me: string)
+    local x, y, z = r.start_x, r.start_y, r.start_z
+    if x == nil then
+        local mx, my, mz = coords(me)
+        x, y, z = mx, my, mz
+    end
+    if x == nil then
+        return
+    end
+    local before = 0
+    for _ in nearby_vehicles(me) do
+        before += 1
+    end
+    local ok = call("MISC::CLEAR_AREA", "v3,f32,u64->", x, y, z, CLEAR_START_M, "0x0000000000000000")
+    local after = 0
+    for _ in nearby_vehicles(me) do
+        after += 1
+    end
+    local ours = exists(r.rival_veh)
+    for _, e in r.extras or {} do
+        ours = ours and exists(e.veh)
+    end
+    log(string.format("start line cleared (%s): cars around %d -> %d, race cars all still there: %s",
+        if ok then "ok" else "refused", before, after, tostring(ours)))
+end
+
+
 
 -- Your waypoint's GPS route (slot 0 is the player's waypoint): the rival drives it checkpoint by
 -- checkpoint, so you both race the same roads.
@@ -546,6 +590,7 @@ local function line_up(r: Race, me: string)
         return
     end
     dx, dy = dx / len, dy / len
+    r.start_x, r.start_y, r.start_z = a.x, a.y, a.z
     local h = math.atan2(-dx, dy)
     local sidex, sidey = dy, -dx -- to the right of the way the route goes
     local function on_road(x: number, y: number): boolean
@@ -828,7 +873,7 @@ end
 
 type Spot = { x: number, y: number, z: number, h: number }
 
-local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick: string?)
+local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick: string?, called: boolean?)
     local ok, me = call("PLAYER::PLAYER_PED_ID", "->h")
     if not ok then
         return
@@ -970,8 +1015,9 @@ local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick:
             ox, oy = at.x, at.y
         end
         r.sx, r.sy, r.sz, r.sh, r.meet = ox, oy, z + 0.3, at.h, true
-        log(string.format("race spot: GPS height %.1f, yours %.1f: spawning at %.1f", at.z, my_z or -1, z + 0.3))
-        log(string.format("race spot: rival spawning at %.0f, %.0f", at.x, at.y))
+        r.called = called
+        log(string.format("%s: rival spawning at %.0f, %.0f (height %.1f)", if called then "called race" else "race spot",
+            ox, oy, z + 0.3))
     else
         say("Calling a rival...", 3000)
     end
@@ -1119,8 +1165,16 @@ local function spawn_step(r: Race, me: string, dt: number)
             end
         end
         if pending == 0 then
-            r.phase, r.t = "waiting", 0
-            log(string.format("race spot: %d rival car(s) waiting (no drivers)", #(r.extras or {}) + 1))
+            if r.called then
+                -- called race: they're parked right behind you, engines on; the horn starts it
+                r.phase, r.t = "ready", 0
+                hud_lines = { "STREET RACE", "The racers are here", "Hold the horn to start" }
+                pcall(UI.notify, "The racers are here. Hold the horn to start.", { title = "Street Race" })
+                log(string.format("called race: %d racer(s) behind you, waiting for the horn", #(r.extras or {}) + 1))
+            else
+                r.phase, r.t = "waiting", 0
+                log(string.format("race spot: %d rival car(s) waiting (no drivers)", #(r.extras or {}) + 1))
+            end
         end
     end
 end
@@ -1472,6 +1526,104 @@ local function meet_tick(r: Race, me: string, dt: number)
     end, { options = { "Race", "Not now" } })
 end
 
+-- ---------------------------------------------------------------------------
+-- Called races: from the settings page you call for a race. The rivals pull up right behind you;
+-- hold the horn and you choose the finish like a honk race.
+-- ---------------------------------------------------------------------------
+-- tried in turn: how far behind you they appear. The script can only take control of a car the
+-- game lists as near you, which at ~100 m it doesn't, so they appear closer than that
+local CALL_BEHIND_M = 9.0
+
+local function call_race(me: string)
+    if race ~= nil then
+        return
+    end
+    local _, my_veh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me, false)
+    local _, wanted = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", me)
+    if not exists(my_veh) then
+        say("Get in a car first", 4000)
+        return
+    end
+    if type(wanted) == "number" and wanted > 0 then
+        say("Lose the cops first", 4000)
+        return
+    end
+    local mx, my, mz = coords(my_veh)
+    local _, h = call("ENTITY::GET_ENTITY_HEADING", "h->f32", my_veh)
+    if mx == nil or type(h) ~= "number" then
+        return
+    end
+    -- right behind you, facing the same way (the others line up further back)
+    local bx, by = math.sin(h), -math.cos(h)
+    local x, y = (mx :: number) + bx * CALL_BEHIND_M, (my :: number) + by * CALL_BEHIND_M
+    start_race(nil, nil, { x = x, y = y, z = mz :: number, h = h }, nil, true)
+    if race then
+        local n = 1 + #((race :: Race).extra_jobs or {})
+        local shown = pcall(UI.notify, string.format("Racers are pulling up behind you (%d).", n), { title = "Street Race" })
+        if not shown then
+            say("Racers are pulling up behind you", 4000)
+        end
+    end
+end
+
+-- Once they're all parked: the finish, chosen like a honk race
+local function ask_finish(r: Race)
+    if r.asked_finish or asking then
+        return
+    end
+    r.asked_finish = true
+    asking = true
+    local _, wp = call("MAP::IS_WAYPOINT_ACTIVE", "->b")
+    local function go(cur: Race)
+        cur.phase, cur.t = "countdown", 0
+        cur.shown = 4
+    end
+    if wp then
+        UI.confirm("Street Race", "The racers are here. Race them to your waypoint?", function(yes: boolean)
+            asking = false
+            local cur = race
+            if cur == nil or cur ~= r then
+                return
+            end
+            if not yes then
+                stop_race("Race called off")
+                return
+            end
+            local _, fx, fy, fz = call("MAP::_GET_WAYPOINT_COORDS", "->v3")
+            cur.fx, cur.fy, cur.fz = fx or cur.fx, fy or cur.fy, fz or cur.fz
+            cur.route = { { x = cur.fx, y = cur.fy, z = cur.fz } }
+            go(cur)
+        end, { options = { "Race", "Call it off" } })
+    else
+        UI.choose("Street Race", "The racers are here. Who picks the finish line?",
+            { "They pick", "I pick on the map" }, function(i: number?)
+                asking = false
+                local cur = race
+                if cur == nil or cur ~= r then
+                    return
+                end
+                if i == nil then
+                    stop_race("Race called off")
+                elseif i == 1 then
+                    local cx, cy, cz = coords(cur.rival_veh)
+                    local a, fd = math.random() * math.pi * 2, rand_in(FINISH_DIST_M)
+                    cur.fx, cur.fy, cur.fz = (cx or cur.fx) + math.cos(a) * fd, (cy or cur.fy) + math.sin(a) * fd, cz or cur.fz
+                    set_waypoint(cur.fx, cur.fy, cur.fz)
+                    cur.phase, cur.t = "picking", 0
+                    say("They're picking the finish...", 2500)
+                else
+                    cur.phase, cur.t = "map", 0
+                    say("Open the map and set the finish. Close it without one and the race is off", 7000)
+                end
+            end, { back = "Call it off" })
+    end
+end
+
+-- the settings page's "Call for a Race" row
+vise.events.on("street_race:call", function()
+    call_pending = true
+end)
+
 -- Settings from the Home screen (street_scene_settings.luau): sent when it loads and on every change
 vise.events.on("street_race:settings", function(set: any)
     if type(set) ~= "table" then
@@ -1560,9 +1712,20 @@ vise.on_tick(function(dt: number)
     end
     if ok_me then
         spot_tick(dt, me_ped)
+        if call_pending then
+            call_pending = false
+            call_race(me_ped)
+        end
     end
     if trigger and race and (race.phase == "waiting" or race.phase == "picking" or race.phase == "map") then
         trigger = false -- honking at the waiting racer does nothing; pull up next to it
+    end
+    if trigger and race and race.phase == "ready" then
+        trigger = false
+        if not asking then
+            hud_lines = {}
+            ask_finish(race :: Race)
+        end
     end
     if trigger then
         if race then
@@ -1641,6 +1804,14 @@ vise.on_tick(function(dt: number)
     end
 
     blip_step(r, dt)
+    if r.phase == "ready" then
+        local mx, my = coords(me)
+        local rx, ry = coords(r.rival_veh)
+        if mx and rx and dist2d(mx :: number, my :: number, rx :: number, ry :: number) > 300 then
+            stop_race("You left the racers behind")
+        end
+        return
+    end
     if r.phase == "waiting" or r.phase == "picking" or r.phase == "map" then
         meet_tick(r, me, dt)
         return
@@ -1660,6 +1831,7 @@ vise.on_tick(function(dt: number)
                 return
             end
             r.cover_hold = 0.4 -- a moment in the dark for the cars to settle
+            clear_start(r, me)
             if r.spot_blip then
                 GameUI.remove_blip(r.spot_blip :: number)
                 r.spot_blip = nil
@@ -1703,6 +1875,14 @@ vise.on_tick(function(dt: number)
                     r.route, r.cp = route, math.min(best + 1, #route)
                     table.insert(r.route, { x = r.fx, y = r.fy, z = r.fz })
                 end
+                -- distance left along the route from each point (progress and positions are
+                -- measured along the road, not in a straight line to the finish)
+                local cum = {}
+                cum[#r.route] = 0
+                for k = #r.route - 1, 1, -1 do
+                    cum[k] = cum[k + 1] + dist2d(r.route[k].x, r.route[k].y, r.route[k + 1].x, r.route[k + 1].y)
+                end
+                r.cum, r.my_cp = cum, 1
                 local rx, ry = coords(r.rival_veh)
                 if rx ~= nil then
                     r.rival_left = dist2d(rx :: number, ry :: number, r.fx, r.fy)
@@ -1786,13 +1966,27 @@ vise.on_tick(function(dt: number)
             r.check_t += dt
             -- (also when the rubber band wants a different speed)
             local band = rubber_band_speed(r.me_left - r.rival_left)
-            if to_target < AUTOPILOT_RETARGET_M or r.check_t > 6 or (band ~= r.ap_speed and r.check_t > 1.5) then
+            -- a new order only when it's near its target, or the rubber band wants a really
+            -- different speed (and not more than every 5 s): each new order resets the
+            -- autopilot, and re-sending them often was making rivals dawdle
+            if to_target < AUTOPILOT_RETARGET_M or (math.abs(band - r.ap_speed) >= 15 and r.check_t > 5) then
                 r.check_t = 0
                 give_autopilot(r)
             end
         end
-        r.me_left = dist2d(mx :: number, my :: number, r.fx, r.fy)
-        r.rival_left = dist2d(rx :: number, ry :: number, r.fx, r.fy)
+        -- your place on the route (nearest point a little way ahead of the last one)
+        if r.cum then
+            local best_k, best_d = r.my_cp or 1, math.huge
+            for k = r.my_cp or 1, math.min(#r.route, (r.my_cp or 1) + 25) do
+                local d = dist2d(mx :: number, my :: number, r.route[k].x, r.route[k].y)
+                if d < best_d then
+                    best_k, best_d = k, d
+                end
+            end
+            r.my_cp = best_k
+        end
+        r.me_left = route_left(r, r.my_cp or 1, mx :: number, my :: number)
+        r.rival_left = route_left(r, r.cp, rx :: number, ry :: number)
         -- finished: near the waypoint, or near the end of the GPS route (the road point closest to
         -- the waypoint, where the autopilot stops when the waypoint is off the road)
         local route_end = if #r.route > 2 then r.route[#r.route - 1] else nil
@@ -1909,10 +2103,10 @@ vise.on_tick(function(dt: number)
                         end
                     end
                     e.cp = best_k
-                    e.left = dist2d(ex :: number, ey :: number, r.fx, r.fy)
+                    e.left = route_left(r, e.cp, ex :: number, ey :: number)
                     e.check_t += dt
                     e.warp_t = math.max(0, e.warp_t - dt)
-                    if dist2d(ex :: number, ey :: number, e.ap_x, e.ap_y) < AUTOPILOT_RETARGET_M or e.check_t > 6 then
+                    if dist2d(ex :: number, ey :: number, e.ap_x, e.ap_y) < AUTOPILOT_RETARGET_M then
                         extra_autopilot(r, e)
                     end
                     -- the same help the first rival gets: back onto the route when lost...
@@ -1949,7 +2143,7 @@ vise.on_tick(function(dt: number)
                     local _, sp = call("ENTITY::GET_ENTITY_SPEED", "h->f32", e.veh)
                     if type(sp) == "number" and sp < 4 then
                         e.slow_t += dt
-                        if e.slow_t > 1.2 and e.slow_t - dt <= 1.2 then
+                        if e.slow_t > 3 and e.slow_t - dt <= 3 then
                             local k, walked = e.cp, 0
                             while k < #r.route - 1 and walked < 40 do
                                 walked += dist2d(r.route[k].x, r.route[k].y, r.route[k + 1].x, r.route[k + 1].y)
@@ -1963,7 +2157,7 @@ vise.on_tick(function(dt: number)
                             call("TASK::_TASK_VEHICLE_AUTOPILOT_TO_COORD", "h,i32,v3,f32,u32->", e.veh,
                                 AUTOPILOT_MODE, tx, ty, b.z, rubber_band_speed(r.me_left - e.left), 0)
                             e.ap_x, e.ap_y, e.check_t = tx, ty, 0
-                        elseif e.slow_t > 4 then
+                        elseif e.slow_t > 7 then
                             e.slow_t = 0
                             extra_autopilot(r, e)
                             call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", e.veh, 15.0, false)
@@ -2037,18 +2231,6 @@ vise.on_tick(function(dt: number)
             if gap_me > 150 then
                 local _, _, rz = coords(r.rival_veh)
                 call("STREAMING::REQUEST_COLLISION_AT_COORD", "v3->", rx, ry, rz or 0)
-            end
-            -- stopped anywhere (not just far away) for 3 s: aim it again and push it on
-            if type(rspeed2) == "number" and rspeed2 < 2 and not (gap_me < 20 and r.rival_left > r.me_left) then
-                r.far_stop = (r.far_stop or 0) + 1
-                if (r.far_stop :: number) >= 3 then
-                    r.far_stop = 0
-                    give_autopilot(r)
-                    call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", r.rival_veh, 15.0, false)
-                    log(string.format("rival stopped %.0f m from you at checkpoint %d: kicked it back into the race", gap_me, r.cp))
-                end
-            else
-                r.far_stop = 0
             end
         end
         r.log_t = (r.log_t or 0) + dt

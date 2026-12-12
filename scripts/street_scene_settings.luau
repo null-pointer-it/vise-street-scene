@@ -37,15 +37,21 @@ local function choice(label: string, key: string, options: { string }, desc: str
     end, { desc = desc })
 end
 
-local page = UI.page({
+local page: any
+page = UI.page({
     title = "VISE Street Scene",
     tabs = {
         { name = "Settings", rows = {
+            UI.header("Race"),
+            UI.action("Call for a Race", function()
+                vise.events.emit("street_race:call", nil)
+                page:close()
+            end, { desc = "Racers pull up right behind you. Hold the horn to start, then choose the finish." }),
             UI.header("Race Spots"),
             choice("Race Spots", "spots", { "Off", "Rare", "Normal", "Often" },
                 "How often a street race starts somewhere near you. At night they come more often."),
-            choice("Rivals at a Spot", "rivals", { "1", "Up to 2", "Up to 3" },
-                "How many rivals can be waiting at a race spot."),
+            choice("Rivals", "rivals", { "1", "Up to 2", "Up to 3" },
+                "How many rivals at a race spot or when you call for a race."),
             UI.header("Racing"),
             choice("Drivers Accept", "accept", { "Rarely", "Sometimes", "Often", "Always" },
                 "How often a driver you honk at takes the race. Same-class cars say yes more often."),
