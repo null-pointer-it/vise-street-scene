@@ -73,7 +73,6 @@ Press **Home** to open the settings, drawn in the look of the game's Settings sc
 - **The map:** the settings can't open the map for you. When you pick the finish yourself, open it on your own.
 - **The black screen:** parts of the HUD, like the minimap, can show over it.
 - **Lost rivals:** a rival sometimes takes a wrong turn or gets stuck. It's put back on track automatically, out of your sight when it can be.
-- **Settings key:** the settings open with a keyboard key only (Home).
 
 ## Files
 
