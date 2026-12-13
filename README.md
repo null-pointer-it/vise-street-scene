@@ -4,14 +4,14 @@
 
 Free-roam street races for GTA VI, as a script for [VISE](https://github.com/letilav0/VISE).
 
-Honk at a driver next to you and race them, follow a tip to a street race that's about to start somewhere in the city, or call racers to you. Rivals follow the same GPS route as you, and the races come with rubber banding, a starting line-up, and a chance the cops show up.
+Honk at a driver next to you and race them, follow a tip to a street race that's about to start somewhere in the city, or call racers to you. Win to build your street rep, put money on races, and at the top a boss racer comes looking for you. Rivals follow the same route as you, and the races come with rubber banding, a starting line-up, and a chance the cops show up.
 
 This is an unofficial fan mod for offline single player. It isn't affiliated with Rockstar Games, Take-Two, or the VISE project.
 
 ## Quick start
 
-1. Install [VISE](https://github.com/letilav0/VISE/releases) (0.4.0 or newer).
-2. Copy `street_scene.luau` and `street_scene_settings.luau` into VISE's `scripts` folder, next to the game.
+1. Install [VISE](https://github.com/letilav0/VISE/releases) 0.5.0 or newer.
+2. Copy `street_scene.luau`, `street_scene_settings.luau` and the `street_race` folder into VISE's `scripts` folder, next to the game.
 3. Start the game and get in a car.
 
 VISE loads scripts on its own, and picks up changes while the game is running.
@@ -22,9 +22,10 @@ VISE loads scripts on its own, and picks up changes while the game is running.
 |---|---|
 | Challenge the car next to you | Hold the horn for 1 second |
 | Cancel a race | Hold the horn again |
-| Call for a race | Home (keyboard), then Call for a Race |
+| Route to a race spot | Press the prompt that comes up with the race spot pop-up |
+| Call for a race | Phone: Street Scene app, then Call for a Race |
 | Start a called race | Hold the horn once the racers are behind you |
-| Settings | Home (keyboard) |
+| Settings, rep | Phone: Street Scene app |
 
 ## Races
 
@@ -34,30 +35,43 @@ Pull up next to a car with a driver and hold the horn. Not everyone wants to rac
 
 - **With a waypoint set**, the race goes to your waypoint.
 - **With no waypoint**, you choose who picks the finish:
-  - **They pick:** the rival picks a finish on a road 1 to 1.6 km away.
+  - **They pick:** the rival picks a finish on a road about 1 to 1.6 km away by road.
   - **I pick on the map:** open the map and set a waypoint. Close it without one and the race is off.
 
 ### Race spots
 
-Every few minutes a pop-up says a street race is starting nearby, and a dot marks the spot on your map. Race spots come more often at night (21:00 to 06:00).
+Every few minutes a chime and a pop-up say a street race is starting nearby, and a yellow "Street Race" dot marks the spot on your map. Press the prompt that comes up with it to get a route there (your own waypoint stays as it is). Race spots come more often at night (21:00 to 06:00).
 
 Drive there and you'll find 1 to 3 rivals waiting. Pull up next to them and accept: the rival picks the finish line.
 
 ### Calling a race
 
-Stop somewhere, press **Home** and pick **Call for a Race**. 1 to 3 racers pull up right behind you with their engines running. Hold the horn to start, then choose the finish the same way as a honk race.
+Stop somewhere, open the **Street Scene** app on your phone and pick **Call for a Race**. 1 to 3 racers pull up right behind you with their engines running. Hold the horn to start, then choose the finish the same way as a honk race.
 
 ### During a race
 
-- **Start:** the screen goes dark while everyone is moved to the line, side by side and facing the route, and traffic around the start is cleared. Then a 3-2-1 countdown.
-- **Rivals:** they follow your GPS route and show as red dots on the minimap. Rubber banding keeps the race close: a rival far ahead eases off, and one far behind pushes.
+- **Start:** the screen goes dark while everyone is moved to the line, side by side and facing the route, and traffic around the start is cleared. You're asked for a bet, then a 3-2-1 countdown.
+- **The route:** at GO the route to the finish turns yellow, like a mission's.
+- **Rivals:** they follow the same route and show as red "Rival" dots on the map. Rubber banding keeps the race close: a rival far ahead eases off, and one far behind pushes.
 - **Finishing:** the panel on the left shows your position, distance and time. Finish first to win. You lose if every rival finishes before you, you get out of your car, it's wrecked, or you die.
 - **Cops:** there's a chance the cops notice the race and you get a wanted level, which goes up to 2 stars if the race keeps going.
-- **Afterwards:** the finish waypoint is cleared, and the rivals drive off like normal traffic.
+- **Afterwards:** the route is cleared, and the rivals drive off like normal traffic.
+
+There are no street races during story missions.
+
+## Street rep
+
+Winning earns rep, and losing costs a little. Your tier goes from Nobody to Known, Respected and Feared, and each tier brings quicker rivals and drivers who turn you down more often unless your car is in their class. At Feared, every few wins a boss racer waits at the next race spot: one fast supercar that never eases off, worth a lot of rep.
+
+Your rep is kept in your story saves: each save has the rep you had when you made it.
+
+## Bets
+
+At the start line you're asked for a bet: no bet, or an amount your wallet can cover. Everyone puts it in and the winner takes it all, so you win your bet once for every rival you beat, or lose it. Boss races are double. A race you cancel costs nothing.
 
 ## Settings
 
-Press **Home** to open the settings, drawn in the look of the game's Settings screen. Changes apply straight away and are saved.
+Open the **Street Scene** app on your phone. The settings page is drawn in the look of the game's Settings screen; changes apply straight away and are saved.
 
 | Setting | Options |
 |---|---|
@@ -66,27 +80,29 @@ Press **Home** to open the settings, drawn in the look of the game's Settings sc
 | Drivers Accept | Rarely, Sometimes, Often, Always |
 | Cops | Off, Low, Normal, High |
 | Rubber Banding | On, Off |
+| Sounds | Off, Quiet, Normal, Loud, Max |
 
 ## Requirements
 
 - GTA VI 1.0.2.1, offline single player.
-- VISE 0.4.0 or newer. Tested with 0.4.0, running through VODKA.
+- VISE 0.5.0 or newer. Tested with 0.5.0, running through VODKA.
 
 ## Known limits
 
-- **Empty cars:** race-spot and called rivals have no one in the driver's seat. Getting a driver to sit in a spawned car didn't work reliably, so the car's autopilot drives it on its own.
-- **Blue spot dot:** the race-spot dot is the game's waypoint-style marker and can't be recoloured yet.
+- **Empty cars:** race-spot and called rivals have no one in the driver's seat. A driver can be made, but won't sit in the car, so the car's autopilot drives it on its own.
+- **Stock paint:** rival cars come in the game's own colours. Scripts can't repaint cars yet.
 - **The map:** the settings can't open the map for you. When you pick the finish yourself, open it on your own.
 - **The black screen:** parts of the HUD, like the minimap, can show over it.
-- **Lost rivals:** rivals are driven by the game's autopilot, so they're not perfect racers. A rival that takes a wrong turn or gets stuck is put back on track automatically, out of your sight when it can be.
-- **Keyboard only:** the settings, and calling a race, are on a keyboard key (Home). Every controller button is already taken by the game.
+- **Lost rivals:** rivals are driven by the game's autopilot, so they're not perfect racers. A rival that takes a wrong turn or gets stuck is put back on track automatically, away from you when it can be.
 
 ## Files
 
 | File | What it is |
 |---|---|
 | `street_scene.luau` | The mod |
-| `street_scene_settings.luau` | The settings screen (optional: without it, the defaults are used) |
+| `street_scene_settings.luau` | The phone app and settings page (optional: without it, the defaults are used) |
+| `street_race/icon.png` | The phone app's icon |
+| `street_race/sounds/` | The countdown, race spot and win / lose sounds |
 
 ## Licence
 
@@ -96,3 +112,4 @@ MIT. See `LICENSE`.
 
 - [VISE](https://github.com/letilav0/VISE) by letilav0 (MIT): the script loader, the Luau API, the UI kit and the game UI helpers this mod is built on.
 - The list of race cars comes from VISE's built-in trainer (`vise-menu`).
+- The sounds were made for this mod.

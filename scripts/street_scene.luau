@@ -8,14 +8,22 @@
 --   Race spots: now and then a pop-up and a map dot show a street race starting near you.
 --   Drive there, pull up next to the rival and accept: it picks the finish. 1-3 rivals.
 --   Hold the horn during a race to cancel it.
+--   Street rep: wins earn rep and losses cost a little. Higher tiers bring quicker rivals; at the
+--   top tier a boss racer shows up every few wins.
 --
 -- Settings (race spots, rivals, acceptance, cops, rubber banding) are on the HOME screen,
 -- in street_scene_settings.luau.
 
 -- Honk next to a car: the game's own yes/no question asks if you want to race that driver
 local UI = require("ui_kit")
--- real time (for telling when the game was paused); nil if the sandbox has no os.clock
-local clock: (() -> number)? = if type(os) == "table" and type(os.clock) == "function" then os.clock else nil
+-- real time in seconds (for telling when the game was paused): VISE 0.5.0's vise.perf.now_ms;
+-- nil on an older VISE
+local perf: any = (vise :: any).perf
+local clock: (() -> number)? = if type(perf) == "table" and type(perf.now_ms) == "function"
+    then function(): number
+        return perf.now_ms() / 1000
+    end
+    else nil
 local asking = false
 -- Not everyone races: the chance a driver takes the challenge, higher when their car is the same
 -- class as yours (they think they can win). A driver who said no won't be asked again.
@@ -48,8 +56,10 @@ local COPS_CHANCE = 0.25          -- chance per race that the cops notice
 local COPS_AFTER_S = { 8, 25 }    -- seconds into the race when they do
 local COPS_ESCALATE_S = 45        -- a second star if the race is still on this much later
 local COPS_MAX_STARS = 2
+-- The race's route to the finish: drawn like a mission's (VISE 0.5.0's VISE::_START_GPS_ROUTE) in
+-- a GPS slot of our own, in yellow, instead of your waypoint
 local GPS_SLOT = 2
-local GPS_COLOUR = 0x0490DEB3      -- mission pink
+local GPS_COLOUR = 0x96085F9C      -- COLOR_YELLOW
 local NO_ENTITY = string.rep("\0", 16)
 
 -- More rivals at a race spot: empty cars like the main rival, each with its own place on the route.
@@ -78,7 +88,8 @@ type Race = {
     ask_cool: number?, far_t: number?, pick_tries: number?,
     off_t: number?, warp_t: number?,
     map_wall: number?, map_paused: boolean?,
-    cops: boolean?, cops_at: number?, cops_stars: number?,
+    cops: boolean?, cops_at: number?, cops_stars: number?, boss: boolean?, bet: number?,
+    bet_asked: boolean?, bet_waiting: boolean?, bet_pick: number?,
     line_wait: number?, cover_hold: number?, spot_blip: number?,
     extras: { Extra }?, extra_jobs: { ExtraJob }?,
     cum: { number }?, my_cp: number?, start_x: number?, start_y: number?, start_z: number?,
@@ -130,12 +141,107 @@ local function say(text: string, ms: number)
     end
 end
 
+-- Sounds (scripts\street_race\sounds, made for this mod): the countdown, a race spot appearing,
+-- winning and losing. Missing files or an older VISE: silent.
+-- Played with play_at for its volume (this script never sets a listener, so they play centred, like
+-- a plain sound); SOUND_VOLUME from the settings page, 0 = off.
+local SOUND_VOLUME = 0.35
+local function sound(name: string)
+    if SOUND_VOLUME <= 0 then
+        return
+    end
+    local vol = SOUND_VOLUME
+    pcall(function()
+        (vise :: any).audio.play_at("street_race/sounds/" .. name .. ".wav", 0, 0, 0, { volume = vol })
+    end)
+end
+
+-- A story mission is on (VISE 0.5.0's vise.gameui.mission_flag): no race spots, honk races or
+-- called races then. Older VISE: never.
+local function in_mission(): boolean
+    local ok, on = pcall(function()
+        return (vise :: any).gameui.mission_flag()
+    end)
+    return ok and on == true
+end
+
+-- Map dots of our own colour (VISE 0.5.0's map styles): the game's waypoint dot, yellow for a
+-- race spot and red for rivals. Made once from the tick; nil (VISE's plain dot with a colour, as
+-- before) when the map styles aren't there.
+local spot_style: number? = nil
+local rival_style: number? = nil
+local styles_tried = false
+local function make_styles()
+    if styles_tried then
+        return
+    end
+    styles_tried = true
+    local WAYPOINT_STYLE = 0x85C4987B -- BLIP_STYLE_WAYPOINT, the dot VISE's blips use
+    local ok1, a, why1 = pcall(GameUI.map.style, "race_spot", { parent = WAYPOINT_STYLE, sprite_color = 0xFFC814 })
+    local ok2, b, why2 = pcall(GameUI.map.style, "race_rival", { parent = WAYPOINT_STYLE, sprite_color = 0xE03228 })
+    spot_style = if ok1 and type(a) == "number" then a else nil
+    rival_style = if ok2 and type(b) == "number" then b else nil
+    vise.log(string.format("[street_scene] map dots: race spot %s, rivals %s",
+        if spot_style then "yellow" else "plain (" .. tostring(if ok1 then why1 else a) .. ")",
+        if rival_style then "red" else "plain (" .. tostring(if ok2 then why2 else b) .. ")"))
+end
+
+-- A blip with our style and a name on the map, falling back to the plain coloured dot
+local function race_blip(x: number, y: number, z: number, style: number?, colour: number, name: string): (number?, string?)
+    if style ~= nil then
+        local id = GameUI.blip({ coords = { x = x, y = y, z = z }, style = style, text = name })
+        if id then
+            return id, nil
+        end
+        id = GameUI.blip({ coords = { x = x, y = y, z = z }, style = style })
+        if id then
+            return id, nil
+        end
+    end
+    return GameUI.blip({ coords = { x = x, y = y, z = z }, color = colour })
+end
+
 local function coords(entity: string): (number?, number?, number?)
     local ok, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", entity, true)
     if ok then
         return x, y, z
     end
     return nil, nil, nil
+end
+
+-- The ground's height at x, y: probed downward from a few heights above `hint` (the game's
+-- collision there is asked for first). nil when there is no ground there yet (not streamed in).
+-- GPS route points are not on the ground (they can be metres above or below the road), so cars are
+-- put at this height wherever it can be had.
+local function ground_at(x: number, y: number, hint: number): number?
+    call("STREAMING::REQUEST_COLLISION_AT_COORD", "v3->", x, y, hint)
+    local out_z, out_n = buffer.create(4), buffer.create(16)
+    for _, up in { 3, 15, 50, 150 } do
+        local ok, hit = call("MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", "v3,buf,buf->b", x, y, hint + up, out_z, out_n)
+        if ok and hit == true then
+            local gz = buffer.readf32(out_z, 0)
+            if gz == gz and gz > -200 and gz < 3000 then
+                return gz
+            end
+        end
+    end
+    return nil
+end
+
+-- A spawned car that has come into range: onto the ground if it's floating (or sunk) by more than
+-- half a metre
+local function settle(veh: string, what: string)
+    local x, y, z = coords(veh)
+    if x == nil then
+        return
+    end
+    local gz = ground_at(x :: number, y :: number, z :: number)
+    if gz ~= nil and math.abs((z :: number) - gz) > 0.5 then
+        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", veh, x, y, gz + 0.3, false, false, false, 0.0)
+        -- (vise.log: `log` is declared further down)
+        vise.log(string.format("[street_scene] %s was at height %.1f, the ground at %.1f: put on it", what, z :: number, gz))
+    end
+    call("VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY", "h,f32->b", veh, 5.0)
 end
 
 local function dist2d(ax: number, ay: number, bx: number, by: number): number
@@ -152,6 +258,118 @@ end
 
 local function log(text: string)
     vise.log("[street_scene] " .. text)
+end
+
+-- Street rep: wins earn it, losses cost a little. Each tier brings quicker rivals and drivers
+-- who turn you down more often unless your car is in their class. At the top tier, every few
+-- wins a boss racer waits at the next race spot: one fast car, no easing off, big rep.
+local REP_TIERS = {
+    { at = 0, name = "Nobody", speed = 0.92, accept = 1.0 },
+    { at = 50, name = "Known", speed = 1.0, accept = 0.9 },
+    { at = 150, name = "Respected", speed = 1.07, accept = 0.75 },
+    { at = 300, name = "Feared", speed = 1.14, accept = 0.6 },
+}
+local BOSS_EVERY = 3     -- wins at the top tier before a boss shows up
+local BOSS_SPEED = 1.25
+local BOSS_REP = 40
+local REP_LOSS = 3
+
+local function stored_number(key: string): number
+    local v = vise.storage.get(key)
+    return if type(v) == "number" then v else 0
+end
+local rep = stored_number("rep")
+local top_wins = stored_number("rep_top_wins")
+local boss_due = vise.storage.get("rep_boss_due") == true
+
+local function tier_of(points: number): number
+    local t = 1
+    for i, tier in REP_TIERS do
+        if points >= tier.at then
+            t = i
+        end
+    end
+    return t
+end
+
+local function send_rep()
+    local t = tier_of(rep)
+    local nxt = REP_TIERS[t + 1]
+    vise.events.emit("street_race:rep", {
+        rep = rep, tier = REP_TIERS[t].name, boss = boss_due,
+        next_name = if nxt then nxt.name else "", next_at = if nxt then nxt.at else 0,
+    })
+end
+
+-- Rep goes with the story save (VISE 0.5.0's save_get / save_set): each save keeps the rep you had
+-- when it was made, and loading it brings that back. vise.storage keeps a copy too (older VISE,
+-- and the start for a save made before this: it takes the rep you have when you first load it).
+local SAVE_NAME = "VISE Street Scene"
+local save_gen = -1 -- the story save generation the rep is from (-1: not looked yet)
+
+local function encode_rep(): string
+    return string.format("1|%d|%d|%d", rep, top_wins, if boss_due then 1 else 0)
+end
+
+local function save_rep()
+    vise.storage.set("rep", rep)
+    vise.storage.set("rep_top_wins", top_wins)
+    vise.storage.set("rep_boss_due", boss_due)
+    if save_gen >= 0 then
+        local gen = save_gen
+        pcall(function()
+            (vise :: any).gameui.save_set(SAVE_NAME, gen, encode_rep())
+        end)
+    end
+    send_rep()
+end
+
+-- From the tick: a story save was loaded (or this is the first look): take its rep
+local function save_sync()
+    local ok, gen, payload, why = pcall(function()
+        return (vise :: any).gameui.save_get(SAVE_NAME)
+    end)
+    if not ok or type(gen) ~= "number" or gen == save_gen then
+        return
+    end
+    save_gen = gen
+    if type(payload) == "string" then
+        local v, r, tw, b = string.match(payload, "^(%d+)|(%d+)|(%d+)|(%d+)$")
+        if v ~= nil then
+            rep, top_wins, boss_due = tonumber(r) or 0, tonumber(tw) or 0, b == "1"
+            vise.storage.set("rep", rep)
+            vise.storage.set("rep_top_wins", top_wins)
+            vise.storage.set("rep_boss_due", boss_due)
+            vise.log(string.format("[street_scene] rep from your story save: %d", rep))
+        end
+    elseif why == "not_read" then
+        vise.log("[street_scene] rep: the story save couldn't be read, keeping " .. rep)
+    else
+        -- a save from before: it starts with the rep you have now
+        pcall(function()
+            (vise :: any).gameui.save_set(SAVE_NAME, gen, encode_rep())
+        end)
+        vise.log(string.format("[street_scene] rep: this story save had none, it starts at %d", rep))
+    end
+    send_rep()
+end
+
+-- Money on a race (VISE 0.5.0's VISE::_ADD_CASH, the wallet): each racer puts in the bet, the
+-- winner takes it all. You win the bet once per rival you beat to the line in first place, and
+-- lose your bet otherwise (a cancelled race costs nothing). A boss race is double. You pick it at
+-- the start line, before the countdown, from what your wallet holds ("No bet" is always there).
+local WALLET = 0x96F2DE61 -- PATHSET_PLAYER_CURRENCY
+local BETS_ON = true
+local BET_STEPS = { 500, 1000, 5000, 10000 }
+
+local function money(n: number): string
+    local s = tostring(math.floor(math.abs(n)))
+    local out = ""
+    while #s > 3 do
+        out = "," .. string.sub(s, -3) .. out
+        s = string.sub(s, 1, -4)
+    end
+    return "$" .. s .. out
 end
 
 -- The vehicle autopilot (found by testing on 1.0.2.1): after _ALLOW_AUTOPILOT_FOR_VEHICLE + _SET_AUTOPILOT_ACTIVE,
@@ -171,20 +389,112 @@ local RUBBER_BAND = {
 }
 local RUBBER_ON = true
 local function rubber_band_speed(lead: number): number
+    local cur = race
+    if cur and cur.boss then
+        -- a boss never eases off, only pushes when behind
+        local speed = AUTOPILOT_SPEED
+        if RUBBER_ON then
+            for _, step in RUBBER_BAND do
+                if lead >= step.lead then
+                    speed = math.max(step.speed, AUTOPILOT_SPEED)
+                    break
+                end
+            end
+        end
+        return speed * BOSS_SPEED
+    end
+    local mult = REP_TIERS[tier_of(rep)].speed
     if not RUBBER_ON then
-        return AUTOPILOT_SPEED
+        return AUTOPILOT_SPEED * mult
     end
     for _, step in RUBBER_BAND do
         if lead >= step.lead then
-            return step.speed
+            return step.speed * mult
         end
     end
-    return AUTOPILOT_SPEED
+    return AUTOPILOT_SPEED * mult
+end
+
+-- Rep for a race that ended: place 1 = won, a higher place = beat some, nil = lost. Returns the
+-- line for the result banner.
+local function race_rep(r: Race, place: number?, total: number): string
+    local before = tier_of(rep)
+    local delta = 0
+    if r.boss then
+        if place == 1 then
+            delta = BOSS_REP
+            boss_due = false
+        else
+            delta = -REP_LOSS -- the boss stays due: it's at the next race spot again
+        end
+    elseif place == 1 then
+        delta = 10 * total + (if (r.cops_stars or 0) > 0 then 5 else 0)
+        if before == #REP_TIERS and not boss_due then
+            top_wins += 1
+            if top_wins >= BOSS_EVERY then
+                top_wins, boss_due = 0, true
+                pcall(UI.notify, "Word is out. A boss racer wants you: watch for the next race spot.",
+                    { title = "Street Race" })
+            end
+        end
+    elseif place ~= nil then
+        delta = 4 * (total + 1 - place)
+    else
+        delta = -REP_LOSS
+    end
+    rep = math.max(0, rep + delta)
+    save_rep()
+    local now = tier_of(rep)
+    log(string.format("rep %+d -> %d (%s)%s", delta, rep, REP_TIERS[now].name, if r.boss then ", boss race" else ""))
+    if now > before then
+        pcall(UI.notify, "You're " .. REP_TIERS[now].name .. " now. Rivals get quicker.", { title = "Street Rep" })
+    elseif now < before then
+        pcall(UI.notify, "Your rep dropped to " .. REP_TIERS[now].name .. ".", { title = "Street Rep" })
+    end
+    if place == 1 then
+        sound("win")
+    elseif place == nil then
+        sound("lose")
+    end
+    return string.format("%s%d rep", if delta >= 0 then "+" else "", delta)
+end
+
+-- The bet's money for a race that ended (place as race_rep); the line for the result banner
+local function race_cash(r: Race, place: number?, total: number): string
+    local bet = r.bet or 0
+    if bet <= 0 then
+        return ""
+    end
+    r.bet = 0 -- paid once
+    local delta = if place == 1 then bet * total else -bet
+    local ok, balance = call("VISE::_ADD_CASH", "u32,i64->i64", WALLET, delta)
+    log(string.format("bet %s%s: wallet now %s", if delta >= 0 then "+" else "-", money(delta),
+        if ok and type(balance) == "number" then money(balance) else tostring(balance)))
+    if not ok or type(balance) ~= "number" or balance < 0 then
+        return ""
+    end
+    return "   " .. (if delta >= 0 then "+" else "-") .. money(delta)
 end
 local AUTOPILOT_AHEAD_M = 70.0      -- target this far ahead along your route
 local AUTOPILOT_RETARGET_M = 35.0   -- new target once the car is this close to the old one
 local OFF_ROUTE_M = 90.0            -- this far from the route for 3 s: the rival is lost
-local WARP_OFF_ROUTE_M = 250.0      -- this far, out of your sight: put it back on the route
+local WARP_OFF_ROUTE_M = 120.0      -- this far, and far from you: put it back on the route
+
+-- Whether a lost or stuck rival may be put back on the route: when it's well away from you (being
+-- "on screen" counts for nothing then: a car 300 m off is on screen and still too small to see
+-- jump), or out of view and not right next to you
+local function can_warp(veh: string, me_x: number, me_y: number): boolean
+    local vx, vy = coords(veh)
+    if vx == nil then
+        return false
+    end
+    local d = dist2d(me_x, me_y, vx :: number, vy :: number)
+    if d > 150 then
+        return true
+    end
+    local _, seen = call("ENTITY::IS_ENTITY_ON_SCREEN", "h->b", veh)
+    return not seen and d > 60
+end
 
 local function route_ahead(r: Race, metres: number): (number, number, number)
     local k, walked = r.cp, 0
@@ -266,18 +576,16 @@ local function route_left(r: Race, cp: number, x: number, y: number): number
     return dist2d(x, y, r.route[cp].x, r.route[cp].y) + cum[cp]
 end
 
--- A stalled rival: first a nudge (aim again, a push); from the second stall on, if you can't see
--- it and it isn't near you, it's put a few checkpoints on along the route
+-- A stalled rival: first a nudge (aim again, a push); from the second stall on, if it's away from
+-- you (can_warp), it's put a few checkpoints on along the route
 local function unstall(r: Race, veh: string, cp: number, p: Progress, me_x: number, me_y: number,
     aim: (number) -> ()): number
     p.stalls += 1
-    local vx, vy = coords(veh)
-    local _, seen = call("ENTITY::IS_ENTITY_ON_SCREEN", "h->b", veh)
-    local near_me = vx ~= nil and dist2d(me_x, me_y, vx :: number, vy :: number) < 60
-    if p.stalls >= 2 and not seen and not near_me and #r.route > cp + 3 then
+    if p.stalls >= 2 and can_warp(veh, me_x, me_y) and #r.route > cp + 3 then
         local k = math.min(#r.route - 2, cp + 2)
         local a, b = r.route[k], r.route[k + 1]
-        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", veh, a.x, a.y, a.z + 0.5, false, false, false, 0.0)
+        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", veh, a.x, a.y, (ground_at(a.x, a.y, a.z) or a.z) + 0.5,
+            false, false, false, 0.0)
         call("ENTITY::SET_ENTITY_HEADING", "h,f32->", veh, math.atan2(-(b.x - a.x), b.y - a.y))
         call("VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY", "h,f32->b", veh, 5.0)
         aim(k)
@@ -598,7 +906,8 @@ local function line_up(r: Race, me: string)
         return ok and yes == true
     end
     local function put(veh: string, x: number, y: number)
-        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", veh, x, y, a.z + 0.6, false, false, false, 0.0)
+        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", veh, x, y, (ground_at(x, y, a.z) or a.z) + 0.6,
+            false, false, false, 0.0)
         call("ENTITY::SET_ENTITY_HEADING", "h,f32->", veh, h)
         call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", veh, 0.0, false)
         call("VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY", "h,f32->b", veh, 5.0)
@@ -934,7 +1243,7 @@ local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick:
             -- it picks a point some way off; the finish becomes the road nearest it
             hold(best_v, true)
             local cx, cy, cz = coords(best_v)
-            local a, fd = math.random() * math.pi * 2, 1000 + math.random() * 600
+            local a, fd = math.random() * math.pi * 2, 500 + math.random() * 300
             r.fx, r.fy, r.fz = (cx or fx) + math.cos(a) * fd, (cy or fy) + math.sin(a) * fd, cz or fz
             call("HUD::_SET_NEW_WAYPOINT_AT_COORD", "f32,f32,f32,i32->", r.fx, r.fy, r.fz, 0)
             r.phase, r.t = "picking", 0
@@ -955,10 +1264,16 @@ local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick:
     -- the street.
     local my_model = model_of(my_veh)
     local car_model = my_model
+    local boss = boss_due and not called -- a race spot while a boss is due: the boss is there
+    if boss then
+        log("race spot: the boss racer")
+    end
     if my_model then
         local ok_c, my_class = call("VEHICLE::GET_VEHICLE_CLASS_FROM_NAME", "u64->u32", my_model)
         if ok_c then
-            local pick = pool_pick(my_class, my_model) or pool_pick(6, my_model)
+            -- a boss drives a supercar whatever you're in
+            local pick = (if boss then pool_pick(7, my_model) else nil) or pool_pick(my_class, my_model)
+                or pool_pick(6, my_model)
             if pick then
                 car_model = pick[1]
                 log(string.format("rival car: %s (class %d)", pick[2], my_class))
@@ -1003,10 +1318,16 @@ local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick:
     }
     if at then
         local r = race :: Race
-        -- the GPS route's height can sit below the road: use whichever is higher, yours or the
-        -- GPS point's
+        -- the GPS route's height can sit a little below the road: then yours is used, but only
+        -- when it's close to the GPS point's. Several metres higher means you're on a hill, a
+        -- bridge or an overpass, and the cars would be made in the air there; then the GPS
+        -- point's height (a little raised) is used, and the cars are put on the ground when
+        -- they come into range.
         local _, _, my_z = coords(my_veh)
-        local z = math.max(at.z, (my_z or at.z) :: number)
+        local z = at.z + 0.7
+        if my_z ~= nil and my_z > at.z and my_z - at.z < 3 then
+            z = my_z
+        end
         -- pulled over on the right side of the road (3.5 m from the middle), if that's still road
         local rx2, ry2 = math.cos(at.h), math.sin(at.h)
         local ox, oy = at.x + rx2 * 3.5, at.y + ry2 * 3.5
@@ -1014,8 +1335,13 @@ local function start_race(forced_v: string?, forced_p: string?, at: Spot?, pick:
         if not (ok_r and on_road) then
             ox, oy = at.x, at.y
         end
+        local gz = ground_at(ox, oy, z)
+        if gz ~= nil then
+            z = gz + 0.5
+        end
         r.sx, r.sy, r.sz, r.sh, r.meet = ox, oy, z + 0.3, at.h, true
         r.called = called
+        r.boss = boss
         log(string.format("%s: rival spawning at %.0f, %.0f (height %.1f)", if called then "called race" else "race spot",
             ox, oy, z + 0.3))
     else
@@ -1058,7 +1384,7 @@ local function extra_jobs_step(r: Race, me: string, dt: number)
                 if veh then
                     j.found = true
                     call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", veh, true, true)
-                    call("VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY", "h,f32->b", veh, 5.0)
+                    settle(veh, "an extra rival car")
                     call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
                     call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, true)
                     call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", j.model)
@@ -1112,7 +1438,7 @@ local function spawn_step(r: Race, me: string, dt: number)
                 r.extra_jobs = {}
                 local fx, fy = -math.sin(r.sh), math.cos(r.sh)
                 local _, cls = call("VEHICLE::GET_VEHICLE_CLASS_FROM_NAME", "u64->u32", r.car_model)
-                for n = 1, math.random(0, MAX_RIVALS - 1) do
+                for n = 1, (if r.boss then 0 else math.random(0, MAX_RIVALS - 1)) do
                     local c = pool_pick(cls or 6, r.car_model)
                     local model = if c then c[1] else r.car_model
                     call("STREAMING::REQUEST_MODEL", "u64->", model)
@@ -1137,7 +1463,7 @@ local function spawn_step(r: Race, me: string, dt: number)
             call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", r.car_model)
             call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", veh, true, true)
             table.insert(last_rival, veh)
-            call("VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY", "h,f32->b", veh, 5.0)
+            settle(veh, "the rival car")
             local _, _, cz = coords(veh)
             log(string.format("rival car found (asked for height %.1f, it's at %.1f)", r.sz, cz or -1))
             -- no driver: the autopilot drives the car itself (putting a driver in kept failing)
@@ -1206,7 +1532,7 @@ local function blip_step(r: Race, dt: number)
     local id, err
     local x, y, z = coords(r.rival_veh)
     if x then
-        id, err = GameUI.blip({ coords = { x = x, y = y, z = z }, color = RIVAL_BLIP_COLOUR })
+        id, err = race_blip(x, y, z :: number, rival_style, RIVAL_BLIP_COLOUR, "Rival")
     end
     if id then
         r.blip = id
@@ -1229,14 +1555,15 @@ local SPOT_EXPIRE_S = 300              -- a spot you don't go to goes away after
 local SPOT_SPAWN_M = 350               -- the rival appears when you're this close
 local SPOT_ASK_M = 15                  -- and asks when you pull up this close
 local SPOT_COLOUR = 0x96085F9C -- COLOR_YELLOW (the hash VISE's docs read out of the game)
-local FINISH_DIST_M = { 1000, 1600 }   -- the rival's finish line, from the spot
+local FINISH_DIST_M = { 500, 800 }     -- the rival's finish line, in a straight line (by road about twice)
 local NIGHT_HOURS = { 21, 5 }          -- game time: from 21:00 to 05:59 counts as night
 local NIGHT_RATE = 2.5                 -- at night the timer runs 2.5x faster (a spot every ~1.5-3 min)
 local night = false
 local night_check_t = 0
 
 local spot: { x: number, y: number, z: number, h: number, state: string, t: number,
-    blip: number?, blip_tries: number, blip_t: number, want: number? }? = nil
+    blip: number?, blip_tries: number, blip_t: number, want: number?,
+    prompt: any?, prompt_t: number?, route_asked: boolean?, routed: boolean? }? = nil
 local spot_wait = SPOT_FIRST_S[1] + math.random() * (SPOT_FIRST_S[2] - SPOT_FIRST_S[1])
 
 local function gps_point(k: number): (number?, number?, number?)
@@ -1287,7 +1614,7 @@ local function rand_in(range: { number }): number
     return range[1] + math.random() * (range[2] - range[1])
 end
 
-local function end_spot(why: string, clear_waypoint: boolean)
+local function end_spot(why: string, clear_wp: boolean)
     local sp = spot
     if sp == nil then
         return
@@ -1295,7 +1622,18 @@ local function end_spot(why: string, clear_waypoint: boolean)
     if sp.blip then
         GameUI.remove_blip(sp.blip)
     end
-    if clear_waypoint and waypoint_near(sp.x, sp.y, 300) then
+    if sp.prompt ~= nil then
+        pcall(function()
+            sp.prompt:remove()
+        end)
+    end
+    if sp.routed then
+        call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", GPS_SLOT)
+        if waypoint_near(sp.x, sp.y, 300) then
+            clear_waypoint() -- (the older-VISE route was a waypoint)
+        end
+    end
+    if clear_wp and waypoint_near(sp.x, sp.y, 300) then
         clear_waypoint()
     end
     log("race spot over: " .. why)
@@ -1312,6 +1650,9 @@ local function new_spot(me: string, forced: boolean): boolean
     if not exists(my_veh) or (wp and not forced) or (type(wanted) == "number" and wanted > 0) then
         return false -- on foot, busy with your own waypoint (or a mission's), or wanted
     end
+    if in_mission() and not forced then
+        return false
+    end
     local px, py, pz = coords(me)
     if px == nil then
         return false
@@ -1327,6 +1668,9 @@ local function new_spot(me: string, forced: boolean): boolean
 end
 
 local function spot_tick(dt: number, me: string)
+    if spot ~= nil and race == nil and in_mission() then
+        end_spot("a mission started", true)
+    end
     local sp = spot
     if sp == nil then
         if race == nil and not asking then
@@ -1379,9 +1723,27 @@ local function spot_tick(dt: number, me: string)
                 -- only the dot stays on the map: the waypoint was just to find a road
                 clear_waypoint()
                 sp.state, sp.t = "going", 0
-                local shown = pcall(UI.notify, "A street race is starting here. It's on your map.", { title = "Street Race" })
+                sound("spot")
+                local shown = pcall(UI.notify, if boss_due then "A boss racer is waiting for you. It's on your map."
+                    else "A street race is starting here. It's on your map.", { title = "Street Race" })
                 if not shown then
                     say("Street race starting: it's on your map", 5000)
+                end
+                -- the game's own interaction prompt for a few seconds: press it for a yellow route
+                -- there (your waypoint stays as it is)
+                -- (a prompt needs a place or an entity: it goes on you)
+                local okp, handle, why = pcall(GameUI.prompt, { entity = me, text = "Set route to the race",
+                    on_press = function()
+                        local cur = spot
+                        if cur ~= nil then
+                            cur.route_asked = true
+                        end
+                    end })
+                if okp and handle ~= nil then
+                    sp.prompt, sp.prompt_t = handle, 15
+                    log("route prompt shown")
+                else
+                    log("route prompt: not shown (" .. tostring(if okp then why else handle) .. ")")
                 end
                 log(string.format("race spot at %.0f, %.0f", x, y))
                 return
@@ -1392,13 +1754,35 @@ local function spot_tick(dt: number, me: string)
         end
         return
     end
+    -- the route prompt: gone after a while, or when pressed (then the yellow route to the spot)
+    if sp.prompt ~= nil then
+        sp.prompt_t = (sp.prompt_t or 0) - dt
+        if sp.route_asked or (sp.prompt_t :: number) <= 0 then
+            pcall(function()
+                sp.prompt:remove()
+            end)
+            sp.prompt = nil
+        end
+    end
+    if sp.route_asked and not sp.routed then
+        sp.routed = true
+        local ok_g, done = call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32", GPS_SLOT, GPS_COLOUR, 0,
+            sp.x, sp.y, sp.z, NO_ENTITY)
+        if ok_g and done == 1 then
+            say("Route set", 1500)
+            log("race spot: yellow route to it")
+        else
+            set_waypoint(sp.x, sp.y, sp.z) -- older VISE: your waypoint instead
+            log("race spot: route by waypoint (" .. tostring(done) .. ")")
+        end
+    end
     -- going there: a yellow dot (VISE's ticks run under several game scripts, so keep trying)
     if sp.blip == nil and sp.blip_tries < 60 then
         sp.blip_t += dt
         if sp.blip_t >= 0.25 then
             sp.blip_t = 0
             sp.blip_tries += 1
-            local id = GameUI.blip({ coords = { x = sp.x, y = sp.y, z = sp.z }, color = SPOT_COLOUR })
+            local id = race_blip(sp.x, sp.y, sp.z, spot_style, SPOT_COLOUR, "Street Race")
             if id then
                 sp.blip = id
                 log("race spot dot made on try " .. sp.blip_tries)
@@ -1538,6 +1922,10 @@ local function call_race(me: string)
     if race ~= nil then
         return
     end
+    if in_mission() then
+        say("No street races during a mission", 4000)
+        return
+    end
     local _, my_veh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me, false)
     local _, wanted = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", me)
     if not exists(my_veh) then
@@ -1640,10 +2028,13 @@ vise.events.on("street_race:settings", function(set: any)
     if type(set.rubber) == "boolean" then
         RUBBER_ON = set.rubber
     end
+    SOUND_VOLUME = pick(set.sound, { 0, 0.2, 0.35, 0.6, 1.0 }, 0.35)
     log(string.format("settings: spots x%.1f, up to %d rivals, accept %.0f%%, cops %.0f%%, rubber banding %s",
         SPOT_RATE, MAX_RIVALS, ACCEPT_CHANCE * 100, COPS_CHANCE * 100, tostring(RUBBER_ON)))
+    send_rep() -- the settings page (re)loaded: tell it the rep too
 end)
 vise.events.emit("street_race:hello", nil)
+send_rep()
 
 vise.on_tick(function(dt: number)
     if not vise.native.available() then
@@ -1683,8 +2074,19 @@ vise.on_tick(function(dt: number)
                 end
                 local gone = not exists(l.veh) and not exists(l.ped)
                 if gone or l.del_t > 15 then
+                    if not gone then
+                        -- the delete never took: hand what's left to the game, which clears it
+                        -- like any parked traffic once you're away from it
+                        for _, e in { l.ped, l.veh } do
+                            if exists(e) then
+                                local b = buffer.create(16)
+                                buffer.writestring(b, 0, e)
+                                call("ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED", "buf->", b)
+                            end
+                        end
+                    end
                     log(string.format("rival despawn %s after %.1f s of tries; car still there: %s, driver still there: %s",
-                        if gone then "done" else "gave up", l.del_t, tostring(exists(l.veh)), tostring(exists(l.ped))))
+                        if gone then "done" else "gave up, released to the game", l.del_t, tostring(exists(l.veh)), tostring(exists(l.ped))))
                     table.remove(leaving, i)
                 end
             end
@@ -1710,6 +2112,8 @@ vise.on_tick(function(dt: number)
             horn_held, horn_fired = 0, false
         end
     end
+    make_styles()
+    save_sync()
     if ok_me then
         spot_tick(dt, me_ped)
         if call_pending then
@@ -1730,6 +2134,8 @@ vise.on_tick(function(dt: number)
     if trigger then
         if race then
             stop_race("Race cancelled")
+        elseif not asking and ok_me and in_mission() then
+            say("No street races during a mission", 4000)
         elseif not asking and ok_me then
             -- ask first: which car, and do you want to race it?
             local _, my_veh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me_ped, false)
@@ -1740,7 +2146,8 @@ vise.on_tick(function(dt: number)
                 local car, driver = pick_traffic_rival(me_ped, my_veh)
                 local accept = 0
                 if car ~= nil then
-                    accept = ACCEPT_CHANCE
+                    -- the more rep you have, the pickier drivers in other classes get
+                    accept = if ACCEPT_CHANCE >= 1 then 1 else ACCEPT_CHANCE * REP_TIERS[tier_of(rep)].accept
                     local mine_m, theirs_m = model_of(my_veh), model_of(car)
                     if mine_m and theirs_m then
                         local _, c1 = call("VEHICLE::GET_VEHICLE_CLASS_FROM_NAME", "u64->u32", mine_m)
@@ -1849,13 +2256,51 @@ vise.on_tick(function(dt: number)
             r.t, r.shown = 0, 4 -- count from when you can see again
             return
         end
+        -- the bet, at the line before the countdown (cars still held)
+        if BETS_ON and not r.bet_asked and not asking then
+            r.bet_asked = true
+            local mult = if r.boss then 2 else 1
+            local ok_c, wallet = call("VISE::_ADD_CASH", "u32,i64->i64", WALLET, 0)
+            local options, stakes = { "No bet" }, { 0 }
+            if ok_c and type(wallet) == "number" then
+                for _, b in BET_STEPS do
+                    if wallet >= b * mult then
+                        table.insert(options, money(b * mult))
+                        table.insert(stakes, b * mult)
+                    end
+                end
+            end
+            if #options > 1 then
+                r.bet_waiting, asking = true, true
+                local text = if r.boss then "Bet on it? (Boss race: double. Winner takes it all.)"
+                    else "Bet on it? Everyone puts it in, the winner takes it all."
+                UI.choose("Street Race", text, options, function(i: number?)
+                    asking = false
+                    local cur = race
+                    if cur == nil or cur ~= r then
+                        return
+                    end
+                    cur.bet_waiting = false
+                    cur.bet_pick = if i ~= nil then stakes[i] else 0 -- closed: no bet, the race goes on
+                    cur.t, cur.shown = 0, 4
+                end)
+            elseif ok_c and type(wallet) == "number" then
+                say("Not enough cash to bet: racing for rep only", 2500)
+            end
+        end
+        if r.bet_waiting then
+            r.t, r.shown = 0, 4
+            return
+        end
         local n = 3 - math.floor(r.t)
         if n ~= r.shown then
             r.shown = n
             if n > 0 then
                 say(tostring(n), 900)
+                sound("beep")
             else
                 say("GO!", 1500)
+                sound("go")
                 if r.meet then
                     call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", r.rival_veh, false)
                 end
@@ -1883,6 +2328,29 @@ vise.on_tick(function(dt: number)
                     cum[k] = cum[k + 1] + dist2d(r.route[k].x, r.route[k].y, r.route[k + 1].x, r.route[k + 1].y)
                 end
                 r.cum, r.my_cp = cum, 1
+                -- the bet picked at the line: taken only if the wallet still holds it
+                r.bet = 0
+                local stake = r.bet_pick or 0
+                if stake > 0 then
+                    local ok_c, wallet = call("VISE::_ADD_CASH", "u32,i64->i64", WALLET, 0)
+                    if ok_c and type(wallet) == "number" and wallet >= stake then
+                        r.bet = stake
+                        log(string.format("bet %s on this race (wallet %s)", money(stake), money(wallet)))
+                    else
+                        log("bet: the wallet can't cover it now (" .. tostring(wallet) .. "), no bet")
+                    end
+                end
+                -- the route to the finish from now on: yellow like a mission's, in our own GPS slot,
+                -- and your waypoint (the route above was read from it) goes. Older VISE: the
+                -- waypoint stays.
+                local ok_g, done = call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32", GPS_SLOT,
+                    GPS_COLOUR, 0, r.fx, r.fy, r.fz, NO_ENTITY)
+                if ok_g and done == 1 then
+                    clear_waypoint()
+                    log("finish route: yellow")
+                else
+                    log("finish route: your waypoint (" .. tostring(done) .. ")")
+                end
                 local rx, ry = coords(r.rival_veh)
                 if rx ~= nil then
                     r.rival_left = dist2d(rx :: number, ry :: number, r.fx, r.fy)
@@ -1932,8 +2400,9 @@ vise.on_tick(function(dt: number)
             if best_d > OFF_ROUTE_M then
                 r.off_t = (r.off_t or 0) + dt
                 if (r.off_t :: number) > 3 then
+                    -- (only the route ahead: aiming it at a checkpoint behind sent it round in circles)
                     local any_k, any_d = r.cp, math.huge
-                    for k = math.max(1, r.cp - 5), #r.route - 1 do
+                    for k = r.cp, #r.route - 1 do
                         local pt = r.route[k]
                         local d = dist2d(rx :: number, ry :: number, pt.x, pt.y)
                         if d < any_d then
@@ -1941,13 +2410,10 @@ vise.on_tick(function(dt: number)
                         end
                     end
                     r.cp = any_k
-                    local _, seen = call("ENTITY::IS_ENTITY_ON_SCREEN", "h->b", r.rival_veh)
-                    local mx2, my2 = coords(me)
-                    local far_from_me = mx2 == nil or dist2d(mx2 :: number, my2 :: number, rx :: number, ry :: number) > 120
-                    if any_d > WARP_OFF_ROUTE_M and not seen and far_from_me and r.warp_t == 0 then
+                    if any_d > WARP_OFF_ROUTE_M and can_warp(r.rival_veh, mx :: number, my :: number) and r.warp_t == 0 then
                         local a, b = r.route[r.cp], r.route[r.cp + 1]
-                        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", r.rival_veh, a.x, a.y, a.z + 0.5,
-                            false, false, false, 0.0)
+                        call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", r.rival_veh, a.x, a.y,
+                            (ground_at(a.x, a.y, a.z) or a.z) + 0.5, false, false, false, 0.0)
                         call("ENTITY::SET_ENTITY_HEADING", "h,f32->", r.rival_veh, math.atan2(-(b.x - a.x), b.y - a.y))
                         call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", r.rival_veh, 25.0, false)
                         r.warp_t = 10
@@ -2039,7 +2505,7 @@ vise.on_tick(function(dt: number)
         end
         if me_dead or wrecked or (r.out_t :: number) > 1.5 then
             local why = if me_dead then "you died" elseif wrecked then "your car is wrecked" else "you got out"
-            banner = { text = "YOU LOST", sub = why, r = 1.0, g = 0.3, b = 0.3, left = BANNER_S }
+            banner = { text = "YOU LOST", sub = why .. "   " .. race_rep(r, nil, 1) .. race_cash(r, nil, 1), r = 1.0, g = 0.3, b = 0.3, left = BANNER_S }
             stop_race("You lost: " .. why)
             return
         end
@@ -2115,7 +2581,7 @@ vise.on_tick(function(dt: number)
                         if e.off_t > 3 then
                             e.off_t = 0
                             local any_k, any_d = e.cp, math.huge
-                            for k = math.max(1, e.cp - 5), #r.route - 1 do
+                            for k = e.cp, #r.route - 1 do
                                 local pt = r.route[k]
                                 local d = dist2d(ex :: number, ey :: number, pt.x, pt.y)
                                 if d < any_d then
@@ -2123,12 +2589,10 @@ vise.on_tick(function(dt: number)
                                 end
                             end
                             e.cp = any_k
-                            local _, seen = call("ENTITY::IS_ENTITY_ON_SCREEN", "h->b", e.veh)
-                            local far_me = dist2d(mx :: number, my :: number, ex :: number, ey :: number) > 120
-                            if any_d > WARP_OFF_ROUTE_M and not seen and far_me and e.warp_t == 0 then
+                            if any_d > WARP_OFF_ROUTE_M and can_warp(e.veh, mx :: number, my :: number) and e.warp_t == 0 then
                                 local a, b = r.route[e.cp], r.route[e.cp + 1]
-                                call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", e.veh, a.x, a.y, a.z + 0.5,
-                                    false, false, false, 0.0)
+                                call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,f32->", e.veh, a.x, a.y,
+                                    (ground_at(a.x, a.y, a.z) or a.z) + 0.5, false, false, false, 0.0)
                                 call("ENTITY::SET_ENTITY_HEADING", "h,f32->", e.veh, math.atan2(-(b.x - a.x), b.y - a.y))
                                 call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", e.veh, 25.0, false)
                                 e.warp_t = 10
@@ -2183,7 +2647,7 @@ vise.on_tick(function(dt: number)
                         e.blip_t += dt
                         if e.blip_t > 0.5 then
                             e.blip_t = 0
-                            e.blip = GameUI.blip({ coords = { x = ex, y = ey, z = ez }, color = RIVAL_BLIP_COLOUR })
+                            e.blip = race_blip(ex, ey, ez :: number, rival_style, RIVAL_BLIP_COLOUR, "Rival")
                         end
                     end
                     if finished(ex :: number, ey :: number, e.left) then
@@ -2206,17 +2670,17 @@ vise.on_tick(function(dt: number)
         if finished(mx :: number, my :: number, r.me_left) then
             local place = ahead + 1
             if place == 1 then
-                banner = { text = "YOU WON", sub = string.format("%.1f s", r.t), r = 0.35, g = 1.0, b = 0.45, left = BANNER_S }
+                banner = { text = if r.boss then "YOU BEAT THE BOSS" else "YOU WON", sub = string.format("%.1f s   ", r.t) .. race_rep(r, 1, total) .. race_cash(r, 1, total), r = 0.35, g = 1.0, b = 0.45, left = BANNER_S }
                 stop_race(string.format("You win! %.1f s", r.t))
             else
                 local names = { "1ST", "2ND", "3RD", "4TH" }
-                banner = { text = "YOU FINISHED " .. names[place], sub = string.format("%.1f s", r.t), r = 1.0, g = 0.75, b = 0.3, left = BANNER_S }
+                banner = { text = "YOU FINISHED " .. names[place], sub = string.format("%.1f s   ", r.t) .. race_rep(r, place, total) .. race_cash(r, place, total), r = 1.0, g = 0.75, b = 0.3, left = BANNER_S }
                 stop_race(string.format("You finished %s of %d. %.1f s", string.lower(names[place]), total + 1, r.t))
             end
             return
         end
         if ahead >= total then
-            banner = { text = "YOU LOST", sub = if total == 1 then string.format("rival finished in %.1f s", r.t) else "every rival finished before you", r = 1.0, g = 0.3, b = 0.3, left = BANNER_S }
+            banner = { text = "YOU LOST", sub = (if total == 1 then string.format("rival finished in %.1f s", r.t) else "every rival finished before you") .. "   " .. race_rep(r, nil, total) .. race_cash(r, nil, total), r = 1.0, g = 0.3, b = 0.3, left = BANNER_S }
             stop_race(if total == 1 then string.format("You lost. Rival finished in %.1f s", r.t) else "You lost: last place")
             return
         end
