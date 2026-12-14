@@ -91,6 +91,7 @@ type Race = {
     cops: boolean?, cops_at: number?, cops_stars: number?, boss: boolean?, bet: number?,
     bet_asked: boolean?, bet_waiting: boolean?, bet_pick: number?,
     line_wait: number?, cover_hold: number?, spot_blip: number?,
+    spot_route: boolean?,      -- the route you asked for to the race spot: kept until you're there
     extras: { Extra }?, extra_jobs: { ExtraJob }?,
     cum: { number }?, my_cp: number?, start_x: number?, start_y: number?, start_z: number?,
     finished_n: number?, main_done: boolean?, called: boolean?,
@@ -165,25 +166,43 @@ local function in_mission(): boolean
     return ok and on == true
 end
 
--- Map dots of our own colour (VISE 0.5.0's map styles): the game's waypoint dot, yellow for a
--- race spot and red for rivals. Made once from the tick; nil (VISE's plain dot with a colour, as
--- before) when the map styles aren't there.
+-- Map icons of our own (VISE 0.5.2's map sprites): a checkered flag for a race spot, a red car for
+-- rivals and a gold one for the boss, drawn from the PNGs in scripts/street_race/. Without the
+-- sprites (older VISE, or VISE turned them off) the coloured dots of VISE 0.5.0's map styles, and
+-- without those VISE's plain dot with a colour. Made once from the tick.
 local spot_style: number? = nil
 local rival_style: number? = nil
+local boss_style: number? = nil
 local styles_tried = false
+local WAYPOINT_STYLE = 0x85C4987B -- BLIP_STYLE_WAYPOINT, the dot VISE's blips use
+
+local function icon_style(name: string, image: string, rim: number, size: number, dot: number): (number?, string)
+    local ok, sprite = pcall(GameUI.map.sprite, name .. "_icon", {
+        image = image, shape = "circle", fit = "inside", rim = 8, rim_color = rim,
+    })
+    if ok and type(sprite) == "number" then
+        local ok2, st = pcall(GameUI.map.style, name, { parent = WAYPOINT_STYLE, sprite = sprite, size = size })
+        if ok2 and type(st) == "number" then
+            return st, "icon"
+        end
+    end
+    local ok3, st = pcall(GameUI.map.style, name, { parent = WAYPOINT_STYLE, sprite_color = dot })
+    if ok3 and type(st) == "number" then
+        return st, "dot"
+    end
+    return nil, "plain (" .. tostring(st) .. ")"
+end
+
 local function make_styles()
     if styles_tried then
         return
     end
     styles_tried = true
-    local WAYPOINT_STYLE = 0x85C4987B -- BLIP_STYLE_WAYPOINT, the dot VISE's blips use
-    local ok1, a, why1 = pcall(GameUI.map.style, "race_spot", { parent = WAYPOINT_STYLE, sprite_color = 0xFFC814 })
-    local ok2, b, why2 = pcall(GameUI.map.style, "race_rival", { parent = WAYPOINT_STYLE, sprite_color = 0xE03228 })
-    spot_style = if ok1 and type(a) == "number" then a else nil
-    rival_style = if ok2 and type(b) == "number" then b else nil
-    vise.log(string.format("[street_scene] map dots: race spot %s, rivals %s",
-        if spot_style then "yellow" else "plain (" .. tostring(if ok1 then why1 else a) .. ")",
-        if rival_style then "red" else "plain (" .. tostring(if ok2 then why2 else b) .. ")"))
+    local a, b, c
+    spot_style, a = icon_style("race_spot", "street_race/flag.png", 0xFFC814, 1.1, 0xFFC814)
+    rival_style, b = icon_style("race_rival", "street_race/rival.png", 0xE03228, 0.9, 0xE03228)
+    boss_style, c = icon_style("race_boss", "street_race/boss.png", 0xFFC814, 1.2, 0xFFC814)
+    vise.log(string.format("[street_scene] map icons: race spot %s, rivals %s, boss %s", a, b, c))
 end
 
 -- A blip with our style and a name on the map, falling back to the plain coloured dot
@@ -555,7 +574,42 @@ end
 -- Rivals from finished races: autopilot off and handed back to the game's traffic (the driver's
 -- normal routine takes over, which is what kept stealing them during races), then car and driver
 -- are removed once they're 150 m from you (or after 3 minutes, in case they never get that far).
-local leaving: { { veh: string, ped: string, t: number, deleting: boolean?, del_t: number? } } = {}
+local leaving: { { veh: string, ped: string, t: number, deleting: boolean?, del_t: number?, early: boolean?, told: boolean?,
+    told_wait: boolean?, seen: { [number]: boolean }? } } = {}
+local last_rival: { string } = {} -- the previous race's car and driver, removed at the next start
+
+-- Cars and people the game made for us that we never got hold of (the game only lists things
+-- near you, so a race spot or meet you didn't go to can leave some). Looked for whenever you're
+-- near where they were made, and removed; forgotten after 20 minutes.
+local orphans: { { x: number, y: number, model: string, ped: boolean, t: number } } = {}
+local function add_orphan(x: number, y: number, model: string, ped: boolean)
+    if model ~= "" then
+        table.insert(orphans, { x = x, y = y, model = model, ped = ped, t = 0 })
+    end
+end
+
+-- A car we made, sent off like traffic (what race rivals do when a race ends): unfrozen, engine on,
+-- cruising. Cars VISE makes belong to no game script, so the game won't let us delete them, but
+-- it does let them drive; the leaving list tries to remove them once they're out of sight.
+local function drive_off(veh: string)
+    call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, false)
+    call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
+    local vx, vy, vz = coords(veh)
+    if vx ~= nil then
+        call("TASK::_TASK_VEHICLE_AUTOPILOT_TO_COORD", "h,i32,v3,f32,u32->", veh, 4, vx, vy, vz, 12.0, 0)
+    end
+    table.insert(leaving, { veh = veh, ped = NO_ENTITY, t = 0 })
+end
+
+-- Remove an entity for good: through the leaving list, which keeps claiming and deleting it on
+-- every tick until it's gone (a delete only works under the game script that owns it)
+local function remove_later(e: string, is_ped: boolean)
+    if is_ped then
+        table.insert(leaving, { veh = NO_ENTITY, ped = e, t = 0, deleting = true, del_t = 0 })
+    else
+        table.insert(leaving, { veh = e, ped = NO_ENTITY, t = 0, deleting = true, del_t = 0 })
+    end
+end
 
 -- Before the countdown: both cars side by side at the start of the route, facing along it, held
 -- still until GO. Only when the start is close (no teleporting across town).
@@ -631,9 +685,47 @@ local function stop_race(reason: string?)
     if r == nil then
         return
     end
+    if r.car_model ~= "" and not exists(r.rival_veh) and r.phase == "find_car" then
+        add_orphan(r.sx, r.sy, r.car_model, false)
+    end
+    for _, j in r.extra_jobs or {} do
+        if j.asked and not j.found and not j.dropped then
+            add_orphan(j.x, j.y, j.model, false)
+        end
+    end
     release_line(r)
     if exists(r.rival_veh) and r.meet then
         call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", r.rival_veh, false)
+    end
+    -- A race that never got to GO (a spot you didn't go to, a called race you turned down, one
+    -- you drove away from): the cars we made are removed. Far from you (out of sight) right away;
+    -- close by they drive off first and go within a minute.
+    local unstarted = r.phase ~= "racing" and r.phase ~= "done"
+    if unstarted then
+        local _, me_now = call("PLAYER::PLAYER_PED_ID", "->h")
+        local px, py = coords(me_now)
+        local function gone_or_leave(veh: string)
+            local vx, vy = coords(veh)
+            local far = px == nil or vx == nil or dist2d(px :: number, py :: number, vx :: number, vy :: number) > 60
+            local _ = far
+            drive_off(veh)
+        end
+        if exists(r.rival_veh) and r.car_model ~= "" then
+            gone_or_leave(r.rival_veh)
+            r.rival_veh = NO_ENTITY
+        end
+        for _, e in r.extras or {} do
+            if exists(e.veh) then
+                gone_or_leave(e.veh)
+            end
+            e.veh = NO_ENTITY
+        end
+        if exists(r.rival_ped) and r.car_model ~= "" then
+            remove_later(r.rival_ped, true)
+            r.rival_ped = NO_ENTITY
+        end
+        last_rival = {}
+        log("race dropped before the start: its cars are being removed")
     end
     if exists(r.rival_veh) then
         -- drive on like traffic: autopilot mode 4 just cruises around (with the race
@@ -1006,7 +1098,15 @@ local function find_spawned(list: { string }, model: string, x: number, y: numbe
     return best
 end
 
-local last_rival: { string } = {} -- the previous race's car and driver, removed at the next start
+
+-- A car we made, just found: locked against you (you can't get in)
+local function lock_ours(veh: string)
+    call("VEHICLE::SET_VEHICLE_DOORS_LOCKED", "h,i32->", veh, 2)
+    local okm, me = call("PLAYER::PLAYER_PED_ID", "->h")
+    if okm then
+        call("VEHICLE::_SET_VEHICLE_DOORS_LOCKED_FOR_PED", "h,h,b->", veh, me, true)
+    end
+end
 
 local function delete_entity(e: string)
     if exists(e) then
@@ -1385,6 +1485,7 @@ local function extra_jobs_step(r: Race, me: string, dt: number)
                     j.found = true
                     call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", veh, true, true)
                     settle(veh, "an extra rival car")
+                    lock_ours(veh)
                     call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
                     call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, true)
                     call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", j.model)
@@ -1395,6 +1496,7 @@ local function extra_jobs_step(r: Race, me: string, dt: number)
                     log("extra rival car found")
                 elseif j.t > 30 then
                     j.dropped = true
+                    add_orphan(j.x, j.y, j.model, false)
                     log("an extra rival didn't show up: racing with fewer")
                 end
             end
@@ -1464,6 +1566,7 @@ local function spawn_step(r: Race, me: string, dt: number)
             call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", veh, true, true)
             table.insert(last_rival, veh)
             settle(veh, "the rival car")
+            lock_ours(veh)
             local _, _, cz = coords(veh)
             log(string.format("rival car found (asked for height %.1f, it's at %.1f)", r.sz, cz or -1))
             -- no driver: the autopilot drives the car itself (putting a driver in kept failing)
@@ -1532,7 +1635,8 @@ local function blip_step(r: Race, dt: number)
     local id, err
     local x, y, z = coords(r.rival_veh)
     if x then
-        id, err = race_blip(x, y, z :: number, rival_style, RIVAL_BLIP_COLOUR, "Rival")
+        id, err = race_blip(x, y, z :: number, if r.boss then boss_style or rival_style else rival_style,
+            RIVAL_BLIP_COLOUR, if r.boss then "Boss" else "Rival")
     end
     if id then
         r.blip = id
@@ -1614,7 +1718,7 @@ local function rand_in(range: { number }): number
     return range[1] + math.random() * (range[2] - range[1])
 end
 
-local function end_spot(why: string, clear_wp: boolean)
+local function end_spot(why: string, clear_wp: boolean, keep_route: boolean?)
     local sp = spot
     if sp == nil then
         return
@@ -1627,7 +1731,7 @@ local function end_spot(why: string, clear_wp: boolean)
             sp.prompt:remove()
         end)
     end
-    if sp.routed then
+    if sp.routed and not keep_route then
         call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", GPS_SLOT)
         if waypoint_near(sp.x, sp.y, 300) then
             clear_waypoint() -- (the older-VISE route was a waypoint)
@@ -1800,13 +1904,20 @@ local function spot_tick(dt: number, me: string)
         -- the dot stays on the map until the race starts: the race takes it over
         local dot = sp.blip
         sp.blip = nil
-        end_spot("you arrived", false)
+        -- the route there stays too (you're still some way off): the race ends it once you arrive
+        local routed = sp.routed == true
+        end_spot("you arrived", false, routed)
         start_race(nil, nil, at)
         local r = race
         if r and dot then
             r.spot_blip = dot
         elseif dot then
             GameUI.remove_blip(dot)
+        end
+        if r then
+            r.spot_route = routed
+        elseif routed then
+            call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", GPS_SLOT)
         end
     end
 end
@@ -2008,6 +2119,815 @@ local function ask_finish(r: Race)
 end
 
 -- the settings page's "Call for a Race" row
+-- ---------------------------------------------------------------------------
+-- Car meets: now and then a meet starts at one of the spots below (mod shops, car washes, gas
+-- stations, club lots and open garage roofs; the places GTABase's map lists, never the 7 where
+-- the game holds its own meets). Your phone pings, the map shows it, and when you get close the
+-- script parks a row of cars there and puts people around them. On foot you can talk to them;
+-- in your car, pull up next to a parked one and challenge it: that car races you like a race
+-- spot's rival (rep and bets as usual).
+-- Places from https://www.gtabase.com/gta-6/map/ (x, y are the game's own coordinates).
+-- ---------------------------------------------------------------------------
+type MeetPlace = { name: string, x: number, y: number, roof: boolean?, spread: number? }
+local MEET_PLACES: { MeetPlace } = {
+    { name = "Xero Gas Station (Crosstown)", x = -706.1, y = 1146.5 },
+    { name = "Southside Gas Station (South)", x = -1673, y = -2188 },
+    { name = "Southside Gas Station (North)", x = -1698.1, y = -1757.7 },
+    { name = "Ron Gas", x = -86.5, y = 1924.5 },
+    { name = "Xero Gas - Salton", x = -1554.3, y = -62.2 },
+    { name = "Arrow Gas - VCIA", x = -1590.7, y = -668.1 },
+    { name = "Arrow Gas - Decor District", x = -16.9, y = 2220.9 },
+    { name = "RON Gas - Washington Beach", x = 1656.1, y = 1744.7 },
+    { name = "Vargo's Gas", x = -877.1, y = 884 },
+    { name = "Emilio's Auto Center Gas", x = -1085.6, y = 721.5 },
+    { name = "Globe Oil Gas - Crosstown", x = -748.9, y = 669.4 },
+    { name = "Ron Gas - Little Cuba", x = -1050.6, y = 203.2 },
+    { name = "LTD Gas - Ocean Beach", x = 1636.6, y = 130.2 },
+    { name = "Xero Gas - Tequesta", x = -1075.5, y = -898 },
+    { name = "Xero Gas - Belville", x = -1420.6, y = 2496.2 },
+    { name = "Fleeca Field", x = -1606, y = 1038, spread = 140 },
+    { name = "Sahara Arena", x = -303, y = 430, spread = 90 },
+    { name = "Wildland Zoo", x = 243, y = 457, spread = 110 },
+    { name = "Ryde Me coach station", x = -1737, y = -108, spread = 70 },
+    { name = "Courtland Park Tennis Complex", x = -79, y = -2138, spread = 70 },
+    { name = "Port Vice City", x = 830, y = -440, spread = 160 },
+    { name = "Leaf Links Golf Club", x = 734.7, y = 2320, spread = 90 },
+    { name = "Washington Beach Marina", x = 1707, y = 1887, spread = 60 },
+    { name = "Vice Beach Hospital", x = 1037, y = 2106, spread = 70 },
+    { name = "Vice Beach Marina, Ocean Beach", x = 1357, y = -112, spread = 60 },
+    { name = "Vice City International Airport", x = -2373, y = -774, spread = 160 },
+    { name = "Shoreline Marina", x = -132, y = 154, spread = 60 },
+    { name = "Bayside Marina", x = -196, y = 936, spread = 60 },
+    { name = "Southside Hospital", x = -1717, y = -2289, spread = 70 },
+    { name = "Peacock Bay Marina", x = -923, y = -2357, spread = 60 },
+    { name = "Rockridge Hospital", x = -1031, y = 885, spread = 70 },
+    { name = "Vice Beach Marina", x = 960, y = 1734, spread = 60 },
+    { name = "Dalton Island Medical Center", x = 1688, y = -1118, spread = 70 },
+    { name = "Dalton Island Marina", x = 1559, y = -1233, spread = 60 },
+    { name = "Gloriana Key Marina", x = 353, y = -1950, spread = 60 },
+}
+
+local MEET_FIRST_S = { 900, 1800 }  -- sporadic: the first meet after 15-30 minutes of playing
+local MEET_GAP_S = { 1500, 2700 }   -- then one every 25-45 minutes (a bit sooner at night)
+local MEET_RATE = 1                 -- 0 off (from the settings later)
+local MEET_DIST_M = { 300, 2000 }   -- how far from you a car_meet is
+local MEET_EXPIRE_S = 600           -- a car_meet you don't go to is over after 10 minutes
+local MEET_LIVE_S = 900             -- and one you're at after 15
+local MEET_SETUP_M = 220            -- the cars and people are made when you're this close
+local MEET_LEAVE_M = 450            -- this far away for 20 s: the car_meet is over
+local MEET_COLOUR = 0xB04CFF
+
+local meet_style: number? = nil
+local meet_styles_tried = false
+local function make_meet_style()
+    if meet_styles_tried or not styles_tried then
+        return
+    end
+    meet_styles_tried = true
+    local why
+    meet_style, why = icon_style("car_meet", "street_race/meet.png", MEET_COLOUR, 1.1, MEET_COLOUR)
+    log("map icon: car meet " .. why)
+end
+
+-- The game's "peds near this ped" list (the same managed array as the cars)
+local function nearby_peds(me: string): { string }
+    local box = buffer.create(64)
+    local ok = call("PED::GET_PED_NEARBY_PEDS", "h,buf,i32->", me, box, -1)
+    if not ok then
+        return {}
+    end
+    return managed_array(box)
+end
+
+-- Idle animations the game's own street people use. Which ones GTA VI still has is logged once
+-- they're tried (a ped that isn't using any after a few seconds just stands there).
+-- Idle animations GTA VI really has: learnt from people around you who are using one (smoking,
+-- leaning, on the phone...), kept in the script's storage. The named ones below are a fallback.
+local learnt_scen: { number } = {}
+do
+    local saved = vise.storage.get("meet_scenarios")
+    if type(saved) == "string" then
+        for part in string.gmatch(saved, "[^,]+") do
+            local n = tonumber(part)
+            if n then
+                table.insert(learnt_scen, n)
+            end
+        end
+    end
+end
+local learn_t = 0
+local function learn_scenarios(me: string, dt: number)
+    learn_t -= dt
+    if learn_t > 0 or #learnt_scen >= 24 then
+        return
+    end
+    learn_t = 3
+    local known: { [number]: boolean } = {}
+    for _, h in learnt_scen do
+        known[h] = true
+    end
+    local added = false
+    local box = buffer.create(64)
+    if not call("PED::GET_PED_NEARBY_PEDS", "h,buf,i32->", me, box, -1) then
+        return
+    end
+    for _, p in managed_array(box) do
+        local _, using = call("PED::IS_PED_USING_ANY_SCENARIO", "h,b->b", p, false)
+        if using == true then
+            local _, kind = call("TASK::_GET_SCENARIO_TYPE_OF_POINT_PED_IS_USING", "h->u32", p)
+            if type(kind) == "number" and kind ~= 0 and not known[kind] then
+                known[kind] = true
+                table.insert(learnt_scen, kind)
+                added = true
+            end
+        end
+    end
+    if added then
+        local parts = {}
+        for _, h in learnt_scen do
+            table.insert(parts, tostring(h))
+        end
+        vise.storage.set("meet_scenarios", table.concat(parts, ","))
+    end
+end
+
+local MEET_SCENARIOS = {
+    "WORLD_HUMAN_SMOKING", "WORLD_HUMAN_STAND_MOBILE", "WORLD_HUMAN_HANG_OUT_STREET",
+    "WORLD_HUMAN_DRINKING", "WORLD_HUMAN_STAND_IMPATIENT", "WORLD_HUMAN_LEANING",
+}
+
+local DECLINE_MEET = { "Nah, I've seen you drive.", "Not tonight, I just got it back from the shop.",
+    "Race you? I'm not that stupid." }
+
+type CarMeetCar = { x: number, y: number, z: number, h: number, model: string, veh: string?, asked: boolean,
+    no: number, set_t: number?, placed: boolean?, dead: boolean? }
+type CarMeetPed = { x: number, y: number, z: number, h: number, model: string?, ped: string?, asked: boolean,
+    scen: string, checked: boolean?, t: number, tries: number?, vis_t: number? }
+type CarMeet = { place: MeetPlace, x: number, y: number, z: number, state: string, t: number,
+    blip: number?, blip_tries: number, blip_t: number, prompt: any?, prompt_t: number?,
+    route_asked: boolean?, routed: boolean?, gz: number?, setup_t: number, far_t: number,
+    cars: { CarMeetCar }, peds: { CarMeetPed }, near: any?, near_what: string?, near_ent: string?,
+    pressed: boolean?, said_t: number, plan_try: number, plan_want: number, plan_wait: number,
+    best_cars: { any }, best_peds: { any }, cx: number?, cy: number?, cleared: boolean?, layout: string }
+
+local car_meet: CarMeet? = nil
+-- a meet that's over: its cars drive off one at a time (a car every 1.2 s, so they don't pile up)
+local breaking_up: { string } = {}
+local break_t = 0
+local orphan_t = 0
+local car_meet_wait = rand_in(MEET_FIRST_S)
+local scen_logged: { [string]: boolean } = {}
+
+local function meet_remove_prompt(m: CarMeet)
+    if m.near ~= nil then
+        pcall(function()
+            m.near:remove()
+        end)
+        m.near, m.near_what, m.near_ent = nil, nil, nil
+    end
+end
+
+local function end_car_meet(why: string)
+    local m = car_meet
+    if m == nil then
+        return
+    end
+    if m.blip then
+        GameUI.remove_blip(m.blip)
+    end
+    if m.prompt ~= nil then
+        pcall(function()
+            m.prompt:remove()
+        end)
+    end
+    meet_remove_prompt(m)
+    if m.routed then
+        call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", GPS_SLOT)
+    end
+    local r = race
+    for _, c in m.cars do
+        if c.veh and not (r and r.rival_veh == c.veh) then
+            table.insert(breaking_up, c.veh :: string)
+        elseif c.asked and c.veh == nil and not c.dead then
+            add_orphan(c.x, c.y, c.model, false)
+        end
+    end
+    for _, p in m.peds do
+        if p.ped then
+            remove_later(p.ped :: string, true)
+        elseif p.asked and p.model then
+            add_orphan(p.x, p.y, p.model :: string, true)
+        end
+    end
+    log("car meet over (" .. m.place.name .. "): " .. why)
+    car_meet = nil
+    car_meet_wait = rand_in(MEET_GAP_S)
+end
+
+local function pick_place(px: number, py: number, nearest: boolean): MeetPlace?
+    local best, best_d, pool = nil, math.huge, {}
+    for _, p in MEET_PLACES do
+        local d = dist2d(px, py, p.x, p.y)
+        if d < best_d then
+            best, best_d = p, d
+        end
+        if d >= MEET_DIST_M[1] and d <= MEET_DIST_M[2] then
+            table.insert(pool, p)
+        end
+    end
+    if nearest then
+        -- one of the 5 closest, at random
+        local all = table.clone(MEET_PLACES)
+        table.sort(all, function(a, b)
+            return dist2d(px, py, a.x, a.y) < dist2d(px, py, b.x, b.y)
+        end)
+        return all[math.random(1, math.min(5, #all))] or best
+    end
+    if #pool == 0 then
+        return nil
+    end
+    return pool[math.random(1, #pool)]
+end
+
+local function new_car_meet(me: string, test: boolean): boolean
+    local px, py, pz = coords(me)
+    if px == nil then
+        return false
+    end
+    local place = pick_place(px :: number, py :: number, test)
+    if place == nil then
+        return false
+    end
+    car_meet = { place = place, x = place.x, y = place.y, z = pz :: number, state = "going", t = 0,
+        blip_tries = 0, blip_t = 0, setup_t = 0, far_t = 0, cars = {}, peds = {}, said_t = 0,
+        plan_try = 0, plan_want = 0, plan_wait = 0, best_cars = {}, best_peds = {},
+        layout = if math.random() < 0.7 then "circle" else "rows" }
+    local m = car_meet :: CarMeet
+    m.plan_want = if m.layout == "circle" then math.random(6, 8) else math.random(4, 6)
+    sound("spot")
+    local shown = pcall(UI.notify, "Car meet going on at " .. place.name .. ". It's on your map.", { title = "Street Scene" })
+    if not shown then
+        say("Car meet at " .. place.name .. ": it's on your map", 5000)
+    end
+    local _ = test
+    log(string.format("car meet at %s (%.0f, %.0f), %.0f m away", place.name, place.x, place.y,
+        dist2d(px :: number, py :: number, place.x, place.y)))
+    return true
+end
+
+-- The highest ground at x, y: a garage roof (probed from well above)
+local function top_at(x: number, y: number): number?
+    call("STREAMING::REQUEST_COLLISION_AT_COORD", "v3->", x, y, 60)
+    local out_z, out_n = buffer.create(4), buffer.create(16)
+    local ok, hit = call("MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", "v3,buf,buf->b", x, y, 400, out_z, out_n)
+    if ok and hit == true then
+        local gz = buffer.readf32(out_z, 0)
+        if gz == gz and gz > -200 and gz < 3000 then
+            return gz
+        end
+    end
+    return nil
+end
+
+-- A line from a to b at bumper height: does it hit anything (a pillar, a pump, a wall, a parked
+-- car)? The game's own line test; anything it can't answer counts as clear.
+local los_broken = false
+local function blocked(ax: number, ay: number, bx: number, by: number, z: number, me: string): boolean
+    if los_broken then
+        return false
+    end
+    local ok, shape = call("SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE", "v3,v3,i32,h,i32->i32",
+        ax, ay, z, bx, by, z, -1, me, 4)
+    if not ok or type(shape) ~= "number" or shape == 0 then
+        los_broken = true
+        log("obstacle line test not available: placing by ground height only")
+        return false
+    end
+    local hit, at, normal, ent = buffer.create(16), buffer.create(16), buffer.create(16), buffer.create(16)
+    local ok2, status = call("SHAPETEST::GET_SHAPE_TEST_RESULT", "i32,buf,buf,buf,buf,b->u32", shape, hit, at, normal, ent, false)
+    if not ok2 or status ~= 2 then
+        return false
+    end
+    return buffer.readi32(hit, 0) ~= 0
+end
+
+-- The rectangle a car parks in, checked with lines: its four sides and both diagonals, low and
+-- at roof height (a pillar between the probes, a low wall, a pump island)
+local function slot_clear(x: number, y: number, z: number, h: number, half_len: number, half_w: number, me: string,
+    heights: { number }): boolean
+    local fx, fy = -math.sin(h), math.cos(h)
+    local sx, sy = fy, -fx
+    local c = {}
+    for _, k in { { 1, 1 }, { 1, -1 }, { -1, -1 }, { -1, 1 } } do
+        table.insert(c, { x + fx * half_len * k[1] + sx * half_w * k[2], y + fy * half_len * k[1] + sy * half_w * k[2] })
+    end
+    for _, hz in heights do
+        for i = 1, 4 do
+            local a, b = c[i], c[(i % 4) + 1]
+            if blocked(a[1], a[2], b[1], b[2], z + hz, me) then
+                return false
+            end
+        end
+        if blocked(c[1][1], c[1][2], c[3][1], c[3][2], z + hz, me) or blocked(c[2][1], c[2][2], c[4][1], c[4][2], z + hz, me) then
+            return false
+        end
+    end
+    return true
+end
+
+-- On a road (the game's road map): the middle and both ends of a car's spot
+local function on_road(x: number, y: number, z: number, h: number, half_len: number): boolean
+    local fx, fy = -math.sin(h), math.cos(h)
+    for _, k in { 0, -1, 1 } do
+        local ok, yes = call("PATH::IS_POINT_ON_ROAD", "v3->b", x + fx * half_len * k, y + fy * half_len * k, z + 0.5)
+        if ok and yes == true then
+            return true
+        end
+    end
+    return false
+end
+
+-- A flat bit of ground at about height `gz`: the point and a car's length around it
+local function flat_at(x: number, y: number, gz: number, h: number, half_len: number): number?
+    local z = ground_at(x, y, gz)
+    if z == nil or math.abs(z - gz) > 1.2 then
+        return nil
+    end
+    local fx, fy = -math.sin(h), math.cos(h)
+    local sx, sy = fy, -fx
+    local half_w = if half_len > 1 then 1.2 else 0
+    for _, s in { -1, 1 } do
+        for _, w in (if half_w > 0 then { -1, 1 } else { 0 }) do
+            local qx = x + fx * half_len * s + sx * half_w * w
+            local qy = y + fy * half_len * s + sy * half_w * w
+            local z2 = ground_at(qx, qy, gz)
+            if z2 == nil or math.abs(z2 - z) > 0.5 then
+                return nil
+            end
+        end
+    end
+    return z
+end
+
+-- Where the cars and people go: a row of cars side by side (noses one way), the people in a loose
+-- arc in front of them. Tried around the place in a few directions and offsets; the layout with
+-- the most free, flat slots wins.
+local CAR_CLASSES = { 6, 6, 7, 4, 4, 5, 3, 6 } -- sports, super, muscle, sports classics, coupes
+-- One layout try per tick (each try is a few dozen ground checks). Returns nil while still
+-- trying, true when laid out, false when there's no room.
+local PLAN_TRIES = 10
+local function plan_meet(m: CarMeet, me: string): boolean?
+    local want = m.plan_want
+    m.plan_try += 1
+    do
+        local try = m.plan_try
+        local spread = m.place.spread or 22
+        local off_a, off_d = math.random() * math.pi * 2, if try == 1 then 0 else math.random(4, spread)
+        local cx, cy = m.x + math.cos(off_a) * off_d, m.y + math.sin(off_a) * off_d
+        local h = math.random() * math.pi * 2
+        local fx, fy = -math.sin(h), math.cos(h)   -- across the aisle
+        local sx, sy = fy, -fx                       -- along the rows
+        local cars = {}
+        -- one car's spot: flat, off the road, nothing in the way (a little bigger than a car,
+        -- 2.6 x 1.2 half-sizes, so nothing scrapes)
+        local function try_car(x: number, y: number, ch: number)
+            local z = flat_at(x, y, m.gz :: number, ch, 2.3)
+            if z ~= nil and on_road(x, y, z :: number, ch, 2.3) then
+                z = nil
+            end
+            if z ~= nil and not slot_clear(x, y, z :: number, ch, 2.7, 1.25, me, { 0.7, 1.3 }) then
+                z = nil
+            end
+            if z ~= nil then
+                table.insert(cars, { x = x, y = y, z = z, h = ch, model = "", asked = false, no = #cars + 1 })
+            end
+        end
+        -- where the people's groups stand
+        local group_at: { { number } } = {}
+        if m.layout == "circle" then
+            -- a ring of cars, noses in, the people in the middle. The noses sit on a ring big
+            -- enough for a car about every 5 m, and at least 5.5 m from the middle.
+            local ring = math.max(5.5, want * 5.2 / (2 * math.pi))
+            local turn = math.random() * math.pi * 2
+            for i = 1, want do
+                local a = turn + (i - 1) * (math.pi * 2 / want) + (math.random() - 0.5) * 0.15
+                local r = ring + 2.3 -- the car's middle: its nose ends at the ring
+                local x, y = cx + math.cos(a) * r, cy + math.sin(a) * r
+                local ch = math.atan2(-(cx - x), cy - y) + (math.random() - 0.5) * 0.35
+                try_car(x, y, ch)
+            end
+            local n_groups = math.random(1, 2)
+            for g = 1, n_groups do
+                local a, r = math.random() * math.pi * 2, if n_groups == 1 then 0.5 else 2.6
+                table.insert(group_at, { cx + math.cos(a + g * math.pi) * r, cy + math.sin(a + g * math.pi) * r })
+            end
+        else
+            -- two rows facing each other across an aisle, the people in the aisle
+            local AISLE = 5.0 -- each row's noses this far from the aisle's middle
+            local rows = { math.ceil(want / 2), math.floor(want / 2) }
+            for row = 1, 2 do
+                local n = rows[row]
+                local side = if row == 1 then -1 else 1
+                -- noses toward the aisle, each car a little turned, 4.5-5.5 m apart
+                local base_h = if row == 1 then h else h + math.pi
+                local stagger = if row == 2 then 2.4 else 0
+                for i = 1, n do
+                    local along = (i - (n + 1) / 2) * (4.5 + math.random()) + stagger
+                    local back = AISLE + 2.3
+                    try_car(cx + sx * along + fx * back * side, cy + sy * along + fy * back * side,
+                        base_h + (math.random() - 0.5) * 0.5)
+                end
+            end
+            local n_groups = math.random(2, 3)
+            for g = 1, n_groups do
+                local along = (g - (n_groups + 1) / 2) * 6.0 + (math.random() - 0.5) * 1.5
+                local across = (math.random() - 0.5) * 2.0
+                table.insert(group_at, { cx + sx * along + fx * across, cy + sy * along + fy * across })
+            end
+        end
+        if #cars > #m.best_cars then
+            -- people in little groups of 2-3 in the aisle, each turned to face their group's
+            -- middle, as if talking
+            local peds = {}
+            for _, gp in group_at do
+                local gx, gy = gp[1], gp[2]
+                local size = math.random(2, 3)
+                local turn = math.random() * math.pi * 2
+                for k = 1, size do
+                    local a = turn + (k - 1) * (math.pi * 2 / size)
+                    local r = 0.9 + math.random() * 0.3
+                    local x, y = gx + math.cos(a) * r, gy + math.sin(a) * r
+                    local z = flat_at(x, y, m.gz :: number, h, 0.5)
+                    if z ~= nil and not slot_clear(x, y, z :: number, h, 0.4, 0.4, me, { 1.0 }) then
+                        z = nil
+                    end
+                    if z ~= nil then
+                        -- the heading that faces the group's middle (headings are radians)
+                        local ph = math.atan2(-(gx - x), gy - y) + (math.random() - 0.5) * 0.4
+                        table.insert(peds, { x = x, y = y, z = z, h = ph, asked = false, t = 0,
+                            scen = MEET_SCENARIOS[math.random(1, #MEET_SCENARIOS)] })
+                    end
+                end
+            end
+            m.best_cars, m.best_peds = cars, peds
+            m.cx, m.cy = cx, cy
+        end
+    end
+    if #m.best_cars < want and m.plan_try < (if m.place.spread then PLAN_TRIES * 2 else PLAN_TRIES) then
+        return nil
+    end
+    local best_cars, best_peds = m.best_cars, m.best_peds
+    if #best_cars < 3 then
+        m.plan_try, m.best_cars, m.best_peds = 0, {}, {}
+        return false
+    end
+    -- car models: a mix of fast classes from the trainer's lists
+    for _, c in best_cars do
+        local pick = pool_pick(CAR_CLASSES[math.random(1, #CAR_CLASSES)])
+        if pick then
+            c.model = pick[1]
+            call("STREAMING::REQUEST_MODEL", "u64->", c.model)
+        end
+    end
+    -- people: looks copied from people walking around you
+    local looks = {}
+    for _, p in nearby_peds(me) do
+        local _, in_car = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", p, false)
+        if p ~= me and not in_car then
+            local mdl = model_of(p)
+            if mdl then
+                table.insert(looks, mdl)
+            end
+        end
+    end
+    for _, p in best_peds do
+        if #looks > 0 then
+            p.model = looks[math.random(1, #looks)]
+        end
+    end
+    m.cars, m.peds = best_cars, best_peds
+    log(string.format("car meet laid out (%s): %d cars, %d people (%d looks to copy)", m.layout, #best_cars, #best_peds, #looks))
+    return true
+end
+
+local function meet_spawn_step(m: CarMeet, me: string, dt: number)
+    local known: { [string]: boolean } = { [me] = true }
+    for _, c in m.cars do
+        if c.veh then known[c.veh] = true end
+    end
+    for _, p in m.peds do
+        if p.ped then known[p.ped] = true end
+    end
+    local cars_near = nil
+    for _, c in m.cars do
+        if c.veh == nil and c.model ~= "" then
+            if not c.asked then
+                local _, loaded = call("STREAMING::HAS_MODEL_LOADED", "u64->b", c.model)
+                if loaded then
+                    local ok, taken = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", c.model, c.x, c.y, c.z + 0.4, c.h)
+                    c.asked = ok and taken == 1
+                end
+            else
+                cars_near = cars_near or nearby_vehicles(me)
+                local v = find_spawned(cars_near :: { string }, c.model, c.x, c.y, 4, known)
+                if v then
+                    c.veh = v
+                    c.set_t = 0
+                    known[v] = true
+                    call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", v, true, true)
+                    call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", c.model)
+                    call("VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY", "h,f32->b", v, 5.0)
+                    lock_ours(v)
+                end
+            end
+        elseif c.veh and not c.placed then
+            -- a second after it's found: still where it was asked for and on the ground? Then it
+            -- stays (held still); else it spawned wrong (in a wall, on a roof edge, tipped over)
+            -- and is removed
+            c.set_t = (c.set_t or 0) + dt
+            if (c.set_t :: number) > 1.0 then
+                local vx, vy, vz = coords(c.veh :: string)
+                local ok_u, flipped = call("ENTITY::IS_ENTITY_UPSIDEDOWN", "h->b", c.veh)
+                local bad = vx == nil or dist2d(vx :: number, vy :: number, c.x, c.y) > 2.0
+                    or math.abs((vz :: number) - c.z) > 1.5 or (ok_u and flipped == true)
+                if bad then
+                    log(string.format("car meet: a car spawned wrong (%.1f m off, height %.1f vs %.1f): removed",
+                        if vx then dist2d(vx :: number, vy :: number, c.x, c.y) else -1, vz or -1, c.z))
+                    drive_off(c.veh :: string)
+                    c.veh, c.dead = nil, true
+                else
+                    c.placed = true
+                    call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", c.veh, true)
+                    -- running, lights on (GTA VI's lights: 1 off, 2 on)
+                    call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", c.veh, true, true, false)
+                    call("VEHICLE::SET_VEHICLE_LIGHTS", "h,i32->", c.veh, 2)
+                end
+            end
+        end
+    end
+    local peds_near = nil
+    for _, p in m.peds do
+        if p.ped == nil and p.model ~= nil then
+            if not p.asked then
+                local ok, taken = call("VISE::_CREATE_PED", "u64,v3,f32->i32", p.model, p.x, p.y, p.z + 1.0, p.h)
+                p.asked = ok and taken == 1
+            else
+                peds_near = peds_near or nearby_peds(me)
+                local ped = find_spawned(peds_near :: { string }, p.model :: string, p.x, p.y, 4, known)
+                if ped then
+                    p.ped = ped
+                    known[ped] = true
+                    call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", ped, true, true)
+                    -- people made by a script can arrive hidden in this game version (VISE's
+                    -- npc_director does the same)
+                    call("ENTITY::SET_ENTITY_VISIBLE", "h,b->", ped, true)
+                    call("ENTITY::SET_ENTITY_ALPHA", "h,i32,b->", ped, 255, false)
+                    call("ENTITY::PLACE_ENTITY_ON_GROUND_PROPERLY", "h,b->b", ped, false)
+                    call("ENTITY::SET_ENTITY_HEADING", "h,f32->", ped, p.h)
+                    local hash = if #learnt_scen > 0 and math.random() < 0.85
+                        then learnt_scen[math.random(1, #learnt_scen)] else vise.joaat(p.scen)
+                    p.scen = string.format("0x%08X", hash)
+                    call("TASK::TASK_START_SCENARIO_IN_PLACE_HASH", "h,u32,i32,b,u32,f32,b->", ped, hash, -1, true, 0, 0.0, false)
+                    call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", ped, true)
+                end
+            end
+        elseif p.ped and (p.vis_t or 0) < 4 then
+            -- the game can hide a made person again after we show it: keep showing them a while
+            p.vis_t = (p.vis_t or 0) + dt
+            call("ENTITY::SET_ENTITY_VISIBLE", "h,b->", p.ped, true)
+            call("ENTITY::SET_ENTITY_ALPHA", "h,i32,b->", p.ped, 255, false)
+        elseif p.ped and not p.checked then
+            -- a few seconds in: is the idle animation playing? (logged once per animation)
+            p.t += dt
+            if p.t > 4 then
+                local ok, using = call("PED::IS_PED_USING_ANY_SCENARIO", "h,b->b", p.ped, false)
+                local playing = ok and using == true
+                local what = if (p.tries or 0) == 0 then p.scen else "nearest scenario point"
+                scen_logged[what] = playing
+                if playing or (p.tries or 0) >= 1 then
+                    p.checked = true
+                else
+                    -- the named one isn't in this game: an idle spot of the game's own close by
+                    -- (leaning, sitting, smoking points the street people use), else they just stand
+                    p.tries, p.t = 1, 0
+                    call("TASK::TASK_USE_NEAREST_SCENARIO_TO_COORD", "h,v3,f32,i32,b,b,b,b->", p.ped,
+                        p.x, p.y, p.z, 6.0, -1, false, false, false, false)
+                end
+            end
+        end
+    end
+end
+
+
+-- In your car next to a parked meet car: it races you. Built like a race spot's waiting rival
+-- that has just said yes: it picks a finish, then the usual line-up, bet and countdown.
+local function meet_challenge(m: CarMeet, c: CarMeetCar, me: string)
+    local veh = c.veh :: string
+    local t = tier_of(rep)
+    local no_chance = if t >= 4 then 0.25 elseif t >= 3 then 0.1 else 0
+    if math.random() < no_chance then
+        say(DECLINE_MEET[math.random(1, #DECLINE_MEET)], 3500)
+        c.no = -1 -- this one won't
+        return
+    end
+    for _, e in last_rival do
+        delete_entity(e)
+    end
+    last_rival = { veh }
+    call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, false)
+    call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
+    local rx, ry, rz = coords(veh)
+    local cx, cy, cz = rx or c.x, ry or c.y, rz or c.z
+    local a, fd = math.random() * math.pi * 2, rand_in(FINISH_DIST_M)
+    local fx, fy = cx + math.cos(a) * fd, cy + math.sin(a) * fd
+    race = {
+        phase = "picking", t = 0, rival_veh = veh, rival_ped = NO_ENTITY,
+        fx = fx, fy = fy, fz = cz, shown = 4, result = nil,
+        me_left = 0, rival_left = 0, check_t = 0,
+        route = { { x = fx, y = fy, z = cz } }, cp = 1, cp_left = 1e9,
+        car_model = model_of(veh) or c.model, ap_x = 0, ap_y = 0, ap_speed = 0,
+        sx = cx, sy = cy, sz = cz, sh = c.h, spawn_t = 0, meet = true,
+    }
+    set_waypoint(fx, fy, cz)
+    c.veh = nil -- the race's now (removed at the next race's start, like any rival)
+    meet_remove_prompt(m)
+    say("They pick the finish. Follow them to the line", 3000)
+    log("car meet: a parked car takes the challenge")
+end
+
+local function car_meet_tick(dt: number, me: string)
+    if #breaking_up > 0 then
+        break_t -= dt
+        if break_t <= 0 then
+            break_t = 1.2
+            local veh = table.remove(breaking_up, 1)
+            if exists(veh) then
+                drive_off(veh)
+            end
+        end
+    end
+    local m = car_meet
+    if m == nil then
+        if race == nil and MEET_RATE > 0 then
+            car_meet_wait -= dt * (if night then 1.3 else 1) * MEET_RATE
+            if car_meet_wait <= 0 then
+                local _, wanted = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", me)
+                local busy = in_mission() or (type(wanted) == "number" and wanted > 0)
+                if busy or not new_car_meet(me, false) then
+                    car_meet_wait = 30
+                end
+            end
+        end
+        return
+    end
+    m.t += dt
+    if m.prompt ~= nil then
+        m.prompt_t = (m.prompt_t or 0) - dt
+        if m.route_asked or (m.prompt_t :: number) <= 0 then
+            pcall(function()
+                m.prompt:remove()
+            end)
+            m.prompt = nil
+        end
+    end
+    if m.route_asked and not m.routed then
+        m.routed = true
+        local ok_g, done = call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32", GPS_SLOT, GPS_COLOUR, 0,
+            m.x, m.y, m.z, NO_ENTITY)
+        if not (ok_g and done == 1) then
+            set_waypoint(m.x, m.y, m.z)
+        end
+        say("Route set", 1500)
+    end
+    if m.blip == nil and m.blip_tries < 60 then
+        m.blip_t += dt
+        if m.blip_t >= 0.25 then
+            m.blip_t = 0
+            m.blip_tries += 1
+            m.blip = race_blip(m.x, m.y, m.z, meet_style, MEET_COLOUR, "Car Meet")
+        end
+    end
+    local px, py, pz = coords(me)
+    if px == nil then
+        return
+    end
+    local d = dist2d(px :: number, py :: number, m.x, m.y)
+    if m.state == "going" then
+        if m.t > MEET_EXPIRE_S then
+            end_car_meet("you didn't go")
+            return
+        end
+        if d < MEET_SETUP_M then
+            m.state, m.setup_t = "ground", 0
+        end
+        return
+    end
+    -- you were there: the meet ends a while after you leave, or after a while anyway
+    if race == nil then
+        if d > MEET_LEAVE_M then
+            m.far_t += dt
+            if m.far_t > 20 then
+                end_car_meet("you left")
+                return
+            end
+        else
+            m.far_t = 0
+        end
+        if m.t > MEET_EXPIRE_S + MEET_LIVE_S then
+            end_car_meet("the meet broke up")
+            return
+        end
+    end
+    if m.state == "ground" then
+        -- the place's height: once its collision has loaded (a garage roof from above)
+        m.setup_t += dt
+        if m.place.roof then
+            m.gz = top_at(m.x, m.y)
+        else
+            m.gz = ground_at(m.x, m.y, pz :: number)
+        end
+        if m.gz ~= nil then
+            m.z = m.gz :: number
+            if not m.cleared then
+                -- the game's parked cars and passers-by out of the way first (ours come after)
+                m.cleared = true
+                local okc = call("MISC::CLEAR_AREA", "v3,f32,u64->", m.x, m.y, m.z, 40.0, "0x0000000000000000")
+                log("car meet: the place cleared (" .. (if okc then "ok" else "refused") .. ")")
+                m.plan_wait = 0.5 -- a moment for the cleared cars to go
+                return
+            end
+            m.plan_wait = math.max(0, m.plan_wait - dt)
+            if m.plan_wait > 0 then
+                return
+            end
+            local done = plan_meet(m, me)
+            if done == true then
+                m.state = "live"
+            elseif done == false then
+                -- the ground far off may not be loaded yet: try again as you get closer
+                if d > 80 then
+                    m.plan_wait, m.gz, m.setup_t = 2, nil, 0
+                    log(string.format("car meet: no room found yet (%.0f m away), trying again", d))
+                else
+                    end_car_meet("no room for the cars there")
+                end
+            end
+        elseif m.setup_t > 15 then
+            end_car_meet("its ground never loaded")
+        end
+        return
+    end
+    meet_spawn_step(m, me, dt)
+    if race ~= nil or asking then
+        meet_remove_prompt(m)
+        return
+    end
+    -- the prompt: in your car, stopped next to a parked one: Race
+    local _, my_veh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me, false)
+    local in_car = exists(my_veh)
+    local what, ent, target = nil, nil, nil
+    if in_car then
+        local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", my_veh)
+        if type(speed) == "number" and speed < 3 then
+            local best = 9.0
+            for _, c in m.cars do
+                if c.veh and c.no >= 0 then
+                    local cx, cy = coords(c.veh)
+                    if cx then
+                        local dd = dist2d(px :: number, py :: number, cx :: number, cy :: number)
+                        if dd < best then
+                            best, what, ent, target = dd, "race", c.veh, c
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if what ~= m.near_what or ent ~= m.near_ent then
+        meet_remove_prompt(m)
+        if what ~= nil then
+            local okp, handle = pcall(GameUI.prompt, { entity = me,
+                text = "Challenge to a race",
+                on_press = function()
+                    local cur = car_meet
+                    if cur ~= nil then
+                        cur.pressed = true
+                    end
+                end })
+            if okp and handle ~= nil then
+                m.near, m.near_what, m.near_ent = handle, what, ent
+            end
+        end
+    end
+    m.said_t = math.max(0, m.said_t - dt)
+    if m.pressed then
+        m.pressed = false
+        if m.near_what == "race" and target ~= nil then
+            meet_challenge(m, target :: CarMeetCar, me)
+        end
+    end
+end
+
 vise.events.on("street_race:call", function()
     call_pending = true
 end)
@@ -2049,6 +2969,57 @@ vise.on_tick(function(dt: number)
     end
     GameUI.update() -- finishes blip removals the game deferred
     UI.tick(dt)      -- the question window
+    orphan_t -= dt
+    if #orphans > 0 and orphan_t <= 0 then
+        orphan_t = 1
+        local _, me_now = call("PLAYER::PLAYER_PED_ID", "->h")
+        local px, py = coords(me_now)
+        if px ~= nil then
+            -- ours that are still in use are never touched
+            local keep: { [string]: boolean } = { [me_now] = true }
+            local _, my_veh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me_now, false)
+            keep[my_veh or ""] = true
+            for _, e in last_rival do keep[e] = true end
+            local r = race
+            if r then
+                keep[r.rival_veh] = true
+                for _, e in r.extras or {} do keep[e.veh] = true end
+            end
+            local cm = car_meet
+            if cm then
+                for _, c in cm.cars do if c.veh then keep[c.veh :: string] = true end end
+                for _, q in cm.peds do if q.ped then keep[q.ped :: string] = true end end
+            end
+            local cars, peds = nil, nil
+            for i = #orphans, 1, -1 do
+                local o = orphans[i]
+                o.t += 1
+                if o.t > 1200 then
+                    table.remove(orphans, i)
+                elseif dist2d(px :: number, py :: number, o.x, o.y) < 150 then
+                    local list
+                    if o.ped then
+                        peds = peds or nearby_peds(me_now)
+                        list = peds
+                    else
+                        cars = cars or nearby_vehicles(me_now)
+                        list = cars
+                    end
+                    local e = find_spawned(list :: { string }, o.model, o.x, o.y, 10, keep)
+                    if e then
+                        keep[e] = true
+                        if o.ped then
+                            remove_later(e, true)
+                        else
+                            drive_off(e)
+                        end
+                        table.remove(orphans, i)
+                        log("removed a leftover " .. (if o.ped then "person" else "car") .. " from a race or meet you didn't go to")
+                    end
+                end
+            end
+        end
+    end
     if #leaving > 0 then
         local _, me_now = call("PLAYER::PLAYER_PED_ID", "->h")
         local px, py = coords(me_now)
@@ -2072,6 +3043,16 @@ vise.on_tick(function(dt: number)
                         delete_entity(e)
                     end
                 end
+                if exists(l.veh) then
+                    -- cars: only the game script that owns one can delete it; ours are owned by
+                    -- none, so this mostly does nothing and they stay out there as traffic
+                    local _, ours = call("ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT", "h->b", l.veh)
+                    if ours == true then
+                        local b = buffer.create(16)
+                        buffer.writestring(b, 0, l.veh)
+                        call("VEHICLE::DELETE_VEHICLE", "buf->", b)
+                    end
+                end
                 local gone = not exists(l.veh) and not exists(l.ped)
                 if gone or l.del_t > 15 then
                     if not gone then
@@ -2085,8 +3066,12 @@ vise.on_tick(function(dt: number)
                             end
                         end
                     end
-                    log(string.format("rival despawn %s after %.1f s of tries; car still there: %s, driver still there: %s",
-                        if gone then "done" else "gave up, released to the game", l.del_t, tostring(exists(l.veh)), tostring(exists(l.ped))))
+                    local n_seen = 0
+                    for _ in l.seen or {} do
+                        n_seen += 1
+                    end
+                    log(string.format("rival despawn %s after %.1f s of tries; car still there: %s, driver still there: %s (ticks ran under %d game scripts)",
+                        if gone then "done" else "gave up, released to the game", l.del_t, tostring(exists(l.veh)), tostring(exists(l.ped)), n_seen))
                     table.remove(leaving, i)
                 end
             end
@@ -2113,9 +3098,12 @@ vise.on_tick(function(dt: number)
         end
     end
     make_styles()
+    make_meet_style()
     save_sync()
     if ok_me then
         spot_tick(dt, me_ped)
+        car_meet_tick(dt, me_ped)
+        learn_scenarios(me_ped, dt)
         if call_pending then
             call_pending = false
             call_race(me_ped)
@@ -2200,6 +3188,22 @@ vise.on_tick(function(dt: number)
     local ok, me = call("PLAYER::PLAYER_PED_ID", "->h")
     if not ok then
         return
+    end
+    if r.spot_route then
+        -- the route to the race spot: off once you're there, or once the race has a finish of its own
+        local mx, my = coords(me)
+        local there = mx ~= nil and dist2d(mx :: number, my :: number, r.sx, r.sy) < 60
+        local moved_on = r.phase ~= "waiting" and string.sub(r.phase, 1, 5) ~= "spawn"
+            and string.sub(r.phase, 1, 4) ~= "find"
+        if there or moved_on then
+            r.spot_route = false
+            if there then
+                call("PATH::_STOP_ROUTE_IN_GPS_SLOT", "i32->", GPS_SLOT)
+                if waypoint_near(r.sx, r.sy, 300) then
+                    clear_waypoint()
+                end
+            end
+        end
     end
     if string.sub(r.phase, 1, 5) == "spawn" or string.sub(r.phase, 1, 4) == "find" then
         spawn_step(r, me, dt)
@@ -2758,6 +3762,7 @@ end)
 
 vise.on_unload(function(reason: string)
     if reason ~= "shutdown" then
+        end_car_meet("script unloaded")
         stop_race(nil)
     end
 end)

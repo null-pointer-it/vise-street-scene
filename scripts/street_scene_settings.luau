@@ -112,6 +112,7 @@ page = UI.page({
             UI.header("How To Race"),
             UI.action("Honk Races", nil, { desc = "Pull up next to a car and hold the horn. With no waypoint, you pick who sets the finish." }),
             UI.action("Race Spots", nil, { desc = "A pop-up and a map dot show where a race is starting. Drive there and pull up next to the rival." }),
+            UI.action("Car Meets", nil, { desc = "Now and then your phone pings about a car meet and it shows on the map. Stop next to a parked car in your own car to race it." }),
         } },
     },
 })

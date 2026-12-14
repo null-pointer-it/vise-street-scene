@@ -4,13 +4,13 @@
 
 Free-roam street races for GTA VI, as a script for [VISE](https://github.com/letilav0/VISE).
 
-Honk at a driver next to you and race them, follow a tip to a street race that's about to start somewhere in the city, or call racers to you. Win to build your street rep, put money on races, and at the top a boss racer comes looking for you. Rivals follow the same route as you, and the races come with rubber banding, a starting line-up, and a chance the cops show up.
+Honk at a driver next to you and race them, follow a tip to a street race that's about to start somewhere in the city, call racers to you, or drop by a car meet and race one of the parked cars. Win to build your street rep, put money on races, and at the top a boss racer comes looking for you. Rivals follow the same route as you, and the races come with rubber banding, a starting line-up, and a chance the cops show up.
 
 This is an unofficial fan mod for offline single player. It isn't affiliated with Rockstar Games, Take-Two, or the VISE project.
 
 ## Quick start
 
-1. Install [VISE](https://github.com/letilav0/VISE/releases) 0.5.0 or newer.
+1. Install [VISE](https://github.com/letilav0/VISE/releases) 0.5.2 or newer.
 2. Copy `street_scene.luau`, `street_scene_settings.luau` and the `street_race` folder into VISE's `scripts` folder, next to the game.
 3. Start the game and get in a car.
 
@@ -24,6 +24,7 @@ VISE loads scripts on its own, and picks up changes while the game is running.
 | Cancel a race | Hold the horn again |
 | Route to a race spot | Press the prompt that comes up with the race spot pop-up |
 | Call for a race | Phone: Street Scene app, then Call for a Race |
+| Race a car at a car meet | Stop next to a parked car in your own car, then press the prompt |
 | Start a called race | Hold the horn once the racers are behind you |
 | Settings, rep | Phone: Street Scene app |
 
@@ -40,7 +41,7 @@ Pull up next to a car with a driver and hold the horn. Not everyone wants to rac
 
 ### Race spots
 
-Every few minutes a chime and a pop-up say a street race is starting nearby, and a yellow "Street Race" dot marks the spot on your map. Press the prompt that comes up with it to get a route there (your own waypoint stays as it is). Race spots come more often at night (21:00 to 06:00).
+Every few minutes a chime and a pop-up say a street race is starting nearby, and a checkered flag marks the spot on your map. Press the prompt that comes up with it to get a route there (your own waypoint stays as it is). The route stays on until you get there. Race spots come more often at night (21:00 to 06:00).
 
 Drive there and you'll find 1 to 3 rivals waiting. Pull up next to them and accept: the rival picks the finish line.
 
@@ -52,12 +53,18 @@ Stop somewhere, open the **Street Scene** app on your phone and pick **Call for 
 
 - **Start:** the screen goes dark while everyone is moved to the line, side by side and facing the route, and traffic around the start is cleared. You're asked for a bet, then a 3-2-1 countdown.
 - **The route:** at GO the route to the finish turns yellow, like a mission's.
-- **Rivals:** they follow the same route and show as red "Rival" dots on the map. Rubber banding keeps the race close: a rival far ahead eases off, and one far behind pushes.
+- **Rivals:** they follow the same route and show on the map as red cars (the boss as a gold one). Rubber banding keeps the race close: a rival far ahead eases off, and one far behind pushes.
 - **Finishing:** the panel on the left shows your position, distance and time. Finish first to win. You lose if every rival finishes before you, you get out of your car, it's wrecked, or you die.
 - **Cops:** there's a chance the cops notice the race and you get a wanted level, which goes up to 2 stars if the race keeps going.
-- **Afterwards:** the route is cleared, and the rivals drive off like normal traffic.
+- **Afterwards:** the route is cleared, and the rivals drive off like normal traffic. The same goes for a race you skip or turn down: its cars drive off.
 
 There are no street races during story missions.
+
+## Car meets
+
+Every now and then your phone pings about a car meet, and a purple meet icon shows where it is on the map. Meets are rare, about one every half hour or so.
+
+Drive there, stop next to one of the parked cars in your own car and press the prompt to race it: it picks a finish, and the race works like any other, rep and bets included.
 
 ## Street rep
 
@@ -85,7 +92,7 @@ Open the **Street Scene** app on your phone. The settings page is drawn in the l
 ## Requirements
 
 - GTA VI 1.0.2.1, offline single player.
-- VISE 0.5.0 or newer. Tested with 0.5.0, running through VODKA.
+- VISE 0.5.2 or newer. Tested with 0.5.2, running through VODKA. On 0.5.0 it still works, with plain coloured dots on the map instead of the icons.
 
 ## Known limits
 
@@ -93,6 +100,7 @@ Open the **Street Scene** app on your phone. The settings page is drawn in the l
 - **Stock paint:** rival cars come in the game's own colours. Scripts can't repaint cars yet.
 - **The map:** the settings can't open the map for you. When you pick the finish yourself, open it on your own.
 - **The black screen:** parts of the HUD, like the minimap, can show over it.
+- **Meet people just stand:** the game ignores idle animations (smoking, phone, leaning) on people a script makes, so they stand around in groups.
 - **Lost rivals:** rivals are driven by the game's autopilot, so they're not perfect racers. A rival that takes a wrong turn or gets stuck is put back on track automatically, away from you when it can be.
 
 ## Files
@@ -102,6 +110,7 @@ Open the **Street Scene** app on your phone. The settings page is drawn in the l
 | `street_scene.luau` | The mod |
 | `street_scene_settings.luau` | The phone app and settings page (optional: without it, the defaults are used) |
 | `street_race/icon.png` | The phone app's icon |
+| `street_race/flag.png`, `rival.png`, `boss.png`, `meet.png` | The map icons for race spots, rivals, the boss and car meets |
 | `street_race/sounds/` | The countdown, race spot and win / lose sounds |
 
 ## Licence
@@ -112,4 +121,5 @@ MIT. See `LICENSE`.
 
 - [VISE](https://github.com/letilav0/VISE) by letilav0 (MIT): the script loader, the Luau API, the UI kit and the game UI helpers this mod is built on.
 - The list of race cars comes from VISE's built-in trainer (`vise-menu`).
-- The sounds were made for this mod.
+- The sounds and map icons were made for this mod.
+- The car meet locations come from [GTABase's interactive GTA 6 map](https://www.gtabase.com/gta-6/map/).
