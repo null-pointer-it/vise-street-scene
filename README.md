@@ -1,11 +1,3 @@
-## Support the Development
-
-Enjoying VISE Street Scene? Consider supporting development!
-
-[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/nullpointerit)
-
-# VISE Street Scene
-
 ![VISE Street Scene](images/screenshot.png)
 
 Free-roam street races for GTA VI, as a script for [VISE](https://github.com/letilav0/VISE).
@@ -13,6 +5,14 @@ Free-roam street races for GTA VI, as a script for [VISE](https://github.com/let
 Honk at a driver next to you and race them, follow a tip to a street race that's about to start somewhere in the city, call racers to you, or drop by a car meet and race one of the parked cars. Win to build your street rep, put money on races, and at the top a boss racer comes looking for you. Rivals follow the same route as you, and the races come with rubber banding, a starting line-up, and a chance the cops show up.
 
 This is an unofficial fan mod for offline single player. It isn't affiliated with Rockstar Games, Take-Two, or the VISE project.
+
+## Support the Development
+
+Enjoying VISE Street Scene? Consider supporting development!
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/nullpointerit)
+
+# VISE Street Scene
 
 ## Quick start
 
