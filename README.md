@@ -1,3 +1,9 @@
+## Support the Development
+
+Enjoying VISE Street Scene? Consider supporting development!
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/nullpointerit)
+
 # VISE Street Scene
 
 ![VISE Street Scene](images/screenshot.png)
